@@ -8,7 +8,7 @@ services:
     hostname: sihr-api
     image: ghcr.io/raymondsugiarto/sihr-api:latest
     ports:
-      - "5031:8080"
+      - "5041:8080"
     environment:
       # Port the server listens on inside the container (mapped above).
       - SERVER_REST_PORT=8080

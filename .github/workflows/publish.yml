@@ -248,7 +248,7 @@ jobs:
             -X POST \
             -H "Content-Type: application/json" \
             --data-binary @/tmp/portainer-auth.json \
-            "$PORTAINER_URL/api/auth")
+            "${PORTAINER_URL%/}/api/auth")
           HTTP_CODE=$(echo "$HTTP_RESPONSE" | tail -1)
           HTTP_BODY=$(echo "$HTTP_RESPONSE" | sed '$d')
           rm -f /tmp/portainer-auth.json
@@ -313,7 +313,7 @@ jobs:
           # Never echo it: it holds secrets.
           STACK_RESPONSE=$(curl -sk -w '\n%{http_code}' \
             -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
-            "$PORTAINER_URL/api/stacks/$PORTAINER_STACK_ID")
+            "${PORTAINER_URL%/}/api/stacks/$PORTAINER_STACK_ID")
           STACK_CODE=$(echo "$STACK_RESPONSE" | tail -1)
           if [ "$STACK_CODE" != "200" ]; then
             echo "::error::could not read stack $PORTAINER_STACK_ID (HTTP $STACK_CODE); refusing to redeploy without its environment variables"
@@ -368,7 +368,7 @@ jobs:
             -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
             -H "Content-Type: application/json" \
             --data-binary @/tmp/portainer-redeploy.json \
-            "${{ secrets.PORTAINER_URL }}/api/stacks/$PORTAINER_STACK_ID?endpointId=$PORTAINER_ENDPOINT_ID")
+            "${PORTAINER_URL%/}/api/stacks/$PORTAINER_STACK_ID?endpointId=$PORTAINER_ENDPOINT_ID")
           HTTP_CODE=$(echo "$HTTP_RESPONSE" | tail -1)
           HTTP_BODY=$(echo "$HTTP_RESPONSE" | sed '$d')
           if [ "${HTTP_CODE:0:1}" != "2" ]; then
