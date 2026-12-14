@@ -33,24 +33,30 @@ Same flow as `receivable-api` / `receivable-ui`: **push to GitHub → Actions bu
 
 The deploy job reads the stack's current variables from Portainer and sends them back unchanged, so redeploys never wipe what you set in the Portainer UI.
 
-## Domains and reverse proxy (nginx)
+## Domain and reverse proxy (nginx)
 
-| Domain                   | Serves                       | `/api` goes to        |
-| ------------------------ | ---------------------------- | --------------------- |
-| `sihr.b8space.com`       | website (`:6033`)            | API (`:5031`)         |
-| `app.sihr.b8space.com`   | Merchant Portal (`:6031`)    | API (`:5031`)         |
-| `admin.sihr.b8space.com` | SaaS Admin Portal (`:6032`)  | API (`:5031`)         |
+Everything lives on one domain, split by path:
 
-The mobile app uses `https://sihr.b8space.com/api/v1`, so `sihr.b8space.com/api` must reach the API. The portals call same-origin `/api/v1` (no `NEXT_PUBLIC_API_BASE_URL` at build), so each portal domain also forwards `/api`.
+| URL                                  | Serves                      | Container port |
+| ------------------------------------ | --------------------------- | -------------- |
+| `https://sihr.b8space.com/`          | website                     | `:6033`        |
+| `https://sihr.b8space.com/merchant/` | Merchant Portal             | `:6031`        |
+| `https://sihr.b8space.com/admin/`    | SaaS Admin Portal           | `:6032`        |
+| `https://sihr.b8space.com/api/`      | API (routes are `/api/v1/*`) | `:5031`        |
+
+The mobile app uses `https://sihr.b8space.com/api/v1`. Because the website, portals and API share one origin, browsers send no cross-origin requests and **CORS is not needed**; `SERVER_REST_CORSORIGINS` is only pinned to `https://sihr.b8space.com`. The portals call same-origin `/api/v1`, and the invite/reset links the API emails use `AUTH_MERCHANTAPPURL=https://sihr.b8space.com/merchant/`.
+
+The portals are built with a Next.js `basePath` (`/merchant`, `/admin`; the `BASE_PATH` build-arg in `frontend/Dockerfile`, set per app in `publish.yml`). nginx must therefore **not** strip the prefix:
 
 ```nginx
-# repeat per domain; change the proxy_pass port in the "/" block
 server {
-    server_name app.sihr.b8space.com;   # + listen 443 ssl, certificates
+    server_name sihr.b8space.com;       # + listen 443 ssl, certificates
     client_max_body_size 10m;           # CSV import / document upload (API limit is 10 MiB)
 
-    location /api/ { proxy_pass http://127.0.0.1:5031; }
-    location /     { proxy_pass http://127.0.0.1:6031; }
+    location /api/      { proxy_pass http://127.0.0.1:5031; }   # no trailing slash on proxy_pass
+    location /merchant/ { proxy_pass http://127.0.0.1:6031; }
+    location /admin/    { proxy_pass http://127.0.0.1:6032; }
+    location /          { proxy_pass http://127.0.0.1:6033; }
 
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
@@ -59,7 +65,7 @@ server {
 }
 ```
 
-Keep `SERVER_REST_CORSORIGINS` and `AUTH_MERCHANTAPPURL` (API stack variables) in step with these domains. HTTPS is required: the Android release build blocks plain http.
+HTTPS is required: the Android release build blocks plain http.
 
 ## Verify
 
