@@ -1,5 +1,13 @@
-bin/
-.env
+# Keep host artefacts and secrets out of the build context; the image compiles from source
+# and gets runtime config from env vars.
 .git
-coverage.out
+.github
+bin
 tmp
+coverage.out
+.env
+.env.*
+stack.env*
+config/resources/*.local.yml
+*.test
+*.out

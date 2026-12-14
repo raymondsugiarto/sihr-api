@@ -1,0 +1,49 @@
+version: "3.7"
+# Portainer stack for the siHR API. The image is built and pushed by
+# .github/workflows/publish.yml; the same workflow then redeploys this stack.
+# Stack variables are set in Portainer (template: stack.env.example).
+services:
+  sihr-api:
+    container_name: sihr-api
+    hostname: sihr-api
+    image: ghcr.io/raymondsugiarto/sihr-api:latest
+    ports:
+      - "5031:8080"
+    environment:
+      # Port the server listens on inside the container (mapped above).
+      - SERVER_REST_PORT=8080
+      - SERVER_REST_ENV=production
+      # Browser origins allowed by CORS (comma separated): the two portals + the website.
+      - SERVER_REST_CORSORIGINS=${SERVER_REST_CORSORIGINS:-https://app.sihr.b8space.com,https://admin.sihr.b8space.com}
+      - LOGGER_LEVEL=${LOGGER_LEVEL:-info}
+      # database.yml - database.main
+      - DATABASE_MAIN_HOST=${DATABASE_MAIN_HOST}
+      - DATABASE_MAIN_PORT=${DATABASE_MAIN_PORT:-5432}
+      - DATABASE_MAIN_USER=${DATABASE_MAIN_USER}
+      - DATABASE_MAIN_PASSWORD=${DATABASE_MAIN_PASSWORD}
+      - DATABASE_MAIN_NAME=${DATABASE_MAIN_NAME:-hr}
+      - DATABASE_MAIN_SCHEMA=${DATABASE_MAIN_SCHEMA:-public}
+      - DATABASE_MAIN_SSLMODE=${DATABASE_MAIN_SSLMODE:-disable}
+      # Apply pending migrations when the server starts, before serving.
+      - DATABASE_MAIN_AUTOMIGRATE=${DATABASE_MAIN_AUTOMIGRATE:-true}
+      # auth.yml - one secret per portal (>= 32 bytes, must differ). Never use the dev- defaults.
+      - AUTH_MERCHANT_JWTSECRET=${AUTH_MERCHANT_JWTSECRET}
+      - AUTH_PLATFORM_JWTSECRET=${AUTH_PLATFORM_JWTSECRET}
+      - AUTH_MERCHANTAPPURL=${AUTH_MERCHANTAPPURL:-https://app.sihr.b8space.com}
+      # notification.yml - must stay off in production (it would log one-time tokens).
+      - NOTIFICATION_LOGLINKS=false
+      # storage.yml - employee documents and photos on the volume below.
+      - STORAGE_LOCALROOT=/app/storage
+    volumes:
+      # Uploaded files must outlive the container. The host dir must be writable by uid 1001.
+      - ${STORAGE_DIR:-./sihr/storage}:/app/storage
+    deploy:
+      update_config:
+        order: start-first
+    restart: always
+    networks:
+      - platform
+
+networks:
+  platform:
+    external: true
