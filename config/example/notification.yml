@@ -1,0 +1,3 @@
+notification:
+  driver: log # log (MVP). Push/email providers are post-MVP.
+  logLinks: true # dev only: print invite/reset links to the log. Rejected in production.

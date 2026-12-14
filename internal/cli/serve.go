@@ -1,0 +1,184 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/spf13/cobra"
+	"gorm.io/gorm"
+
+	"github.com/yourorg/hr-api/config"
+	"github.com/yourorg/hr-api/internal/app"
+	"github.com/yourorg/hr-api/internal/authn"
+	"github.com/yourorg/hr-api/internal/database"
+	"github.com/yourorg/hr-api/internal/logger"
+	"github.com/yourorg/hr-api/internal/module/attendance"
+	"github.com/yourorg/hr-api/internal/module/audit"
+	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/employee"
+	"github.com/yourorg/hr-api/internal/module/leave"
+	"github.com/yourorg/hr-api/internal/module/organization"
+	"github.com/yourorg/hr-api/internal/module/overtime"
+	"github.com/yourorg/hr-api/internal/module/platform"
+	"github.com/yourorg/hr-api/internal/module/roster"
+	"github.com/yourorg/hr-api/internal/module/tenant"
+	"github.com/yourorg/hr-api/internal/notify"
+	"github.com/yourorg/hr-api/internal/ratelimit"
+	"github.com/yourorg/hr-api/internal/storage"
+	"github.com/yourorg/hr-api/internal/tenancy"
+)
+
+func newServeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "serve",
+		Short: "Start the HTTP API",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return serve(cmd.Context())
+		},
+	}
+}
+
+// Modules is the wired application: every HTTP module plus the services the CLI also uses.
+type Modules struct {
+	Handlers []app.Module
+	Platform *platform.Service
+}
+
+// Build wires repositories, services and handlers (manual DI: explicit and greppable).
+func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
+	merchantIssuer, err := authn.NewIssuer(tenancy.PortalMerchant, cfg.Auth.Merchant.JWTSecret, cfg.Auth.Merchant.AccessTTL)
+	if err != nil {
+		return nil, err
+	}
+	platformIssuer, err := authn.NewIssuer(tenancy.PortalPlatform, cfg.Auth.Platform.JWTSecret, cfg.Auth.Platform.AccessTTL)
+	if err != nil {
+		return nil, err
+	}
+	files, err := storage.NewLocal(cfg.Storage.LocalRoot)
+	if err != nil {
+		return nil, err
+	}
+	rule := func(r config.RateRule) ratelimit.Rule { return ratelimit.Rule{Max: r.Max, Window: r.Window} }
+	perIP := ratelimit.NewMemory(rule(cfg.Auth.LoginPerIP))
+	perAccount := ratelimit.NewMemory(rule(cfg.Auth.LoginPerAccount))
+	signupLimit := ratelimit.NewMemory(rule(cfg.Auth.SignupPerIP))
+
+	tx := database.NewTransactor(db)
+	refresh := authn.NewGormRefreshStore(db)
+	notifier := notify.NewLog(log, cfg.Notification.LogLinks)
+
+	auditSvc := audit.NewService(audit.NewGormRepository(db), log)
+	platformSvc := platform.NewService(platform.NewGormRepository(db), refresh, platformIssuer, perIP, perAccount, cfg.Auth.Platform)
+
+	tenantRepo := tenant.NewGormRepository(db)
+	tenants := tenant.NewDirectory(tenantRepo, cfg.Tenant)
+	authSvc := auth.NewService(auth.NewGormRepository(db), tenants, refresh, merchantIssuer, notifier, auditSvc,
+		auth.Limiters{PerIP: perIP, PerAccount: perAccount, Forgot: signupLimit}, cfg.Auth)
+	tenantSvc := tenant.NewService(tenantRepo, tx, authSvc, auditSvc, platformSvc, cfg.Tenant)
+
+	var checker authn.SessionChecker
+	if cfg.Tenant.SessionCheck {
+		checker = authSvc
+	}
+	merchantAuth := authn.Authenticate(merchantIssuer, checker)
+	platformAuth := authn.Authenticate(platformIssuer, platformSvc)
+
+	depts, positions, locations := organization.NewGormRepositories(db)
+	orgSvc := organization.NewService(depts, positions, locations, auditSvc)
+	empSvc := employee.NewService(employee.NewGormRepository(db), tx, orgSvc, tenants, authSvc, auditSvc, files,
+		employee.Config{ImportMaxRows: cfg.Tenant.ImportMaxRows, MaxUploadBytes: cfg.Storage.MaxUploadBytes})
+	// Leave feeds approved leave to roster (leave_conflict warnings) and attendance (on_leave). The
+	// Checker reads the leave tables directly, so it exists before the roster service that needs it,
+	// and the leave service (which reads the roster schedule) is built after it: no cycle.
+	leaveRepo := leave.NewGormRepository(db)
+	leaveChecker := leave.NewChecker(leaveRepo)
+	rosterSvc := roster.NewService(roster.NewGormRepository(db), tx, empSvc, tenants, leaveChecker, notifier, auditSvc)
+	attSvc := attendance.NewService(attendance.Deps{
+		Repo: attendance.NewGormRepository(db), Tx: tx, Employees: empSvc, Locations: orgSvc, Schedule: rosterSvc,
+		Settings: tenants, Devices: authSvc, Leave: leaveChecker, Notifier: notifier, Audit: auditSvc,
+		OfflineMaxAge: cfg.Tenant.OfflineMaxAge,
+	})
+	leaveSvc := leave.NewService(leave.Deps{
+		Repo: leaveRepo, Tx: tx, Employees: empSvc, Schedule: rosterSvc, Settings: tenants, Departments: orgSvc, Files: files,
+		Notifier: notifier, Audit: auditSvc,
+		Config: leave.Config{BackdateDays: cfg.Leave.BackdateDays, MaxRangeDays: cfg.Leave.MaxRangeDays, MaxUploadBytes: cfg.Storage.MaxUploadBytes},
+	})
+	// Overtime validates claims against attendance, rejects leave days through the same leave Checker
+	// and reads the roster schedule; it is built last, after every service it depends on.
+	overtimeSvc := overtime.NewService(overtime.Deps{
+		Repo: overtime.NewGormRepository(db), Tx: tx, Employees: empSvc, Schedule: rosterSvc, Attendance: attSvc, Leave: leaveChecker,
+		Settings: tenants, Departments: orgSvc, Notifier: notifier, Audit: auditSvc,
+		Config: overtime.Config{RequestAheadDays: cfg.Overtime.RequestAheadDays, ClaimBackDays: cfg.Overtime.ClaimBackDays},
+	})
+
+	return &Modules{
+		Platform: platformSvc,
+		Handlers: []app.Module{
+			tenant.NewHandler(tenantSvc, merchantAuth, platformAuth, ratelimit.ByIP(signupLimit, "signup")),
+			auth.NewHandler(authSvc, merchantAuth),
+			platform.NewHandler(platformSvc, platformAuth),
+			audit.NewHandler(auditSvc, merchantAuth),
+			organization.NewHandler(orgSvc, merchantAuth),
+			employee.NewHandler(empSvc, merchantAuth),
+			roster.NewHandler(rosterSvc, merchantAuth),
+			attendance.NewHandler(attSvc, merchantAuth),
+			leave.NewHandler(leaveSvc, merchantAuth),
+			overtime.NewHandler(overtimeSvc, merchantAuth),
+		},
+	}, nil
+}
+
+// serve runs config → logger → database → modules → app → listen; on SIGINT/SIGTERM it shuts down gracefully.
+func serve(ctx context.Context) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := logger.New(cfg.Logger.Level, cfg.Logger.Format)
+
+	if cfg.Database.Main.AutoMigrate {
+		if err := database.WithMigrator(ctx, cfg.Database.Main, "", func(m *database.Migrator) error { return m.Up(0) }); err != nil {
+			return fmt.Errorf("auto-migrate: %w", err)
+		}
+		log.Info("database migrated", "schema", cfg.Database.Main.Schema)
+	}
+	db, err := database.Open(ctx, cfg.Database.Main, "")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close(db) }()
+
+	mods, err := Build(cfg, log, db)
+	if err != nil {
+		return err
+	}
+	srv := app.New(cfg, log, app.NewHealth(database.NewChecker(db)), mods.Handlers...)
+
+	// ---- Lifecycle ----
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Listen() }()
+
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("server stopped: %w", err)
+	case <-ctx.Done():
+		log.Info("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.Rest.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	log.Info("server stopped cleanly")
+	return nil
+}

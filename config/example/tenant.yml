@@ -1,0 +1,10 @@
+# Tenant onboarding defaults.
+tenant:
+  trialDays: 14
+  trialMaxEmployees: 25
+  defaultTimezone: Asia/Jakarta
+  defaultLocale: en # en | id
+  reservedCodes: [ADMIN, API, APP, WWW, ROOT, SUPPORT, SYSTEM, PLATFORM, TEST]
+  importMaxRows: 5000
+  sessionCheck: true
+  offlineMaxAge: 72h

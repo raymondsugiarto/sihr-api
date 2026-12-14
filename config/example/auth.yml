@@ -1,0 +1,26 @@
+# Token and login settings for both portals.
+# JWT secrets MUST be overridden by env in every deployed environment:
+#   AUTH_MERCHANT_JWTSECRET=$(openssl rand -base64 48)
+#   AUTH_PLATFORM_JWTSECRET=$(openssl rand -base64 48)
+# The dev- values below are rejected when server.rest.env=production.
+auth:
+  merchant:
+    jwtSecret: dev-merchant-secret-change-me-0123456789abcdef
+    accessTtl: 15m
+    refreshTtl: 720h # 30 days (mobile app stays signed in)
+  platform:
+    jwtSecret: dev-platform-secret-change-me-0123456789abcdef
+    accessTtl: 10m
+    refreshTtl: 12h # stricter session for SaaS staff
+  inviteTtl: 168h # 7 days
+  resetTtl: 1h
+  loginPerIp:
+    max: 30
+    window: 5m
+  loginPerAccount:
+    max: 5
+    window: 15m
+  signupPerIp:
+    max: 10
+    window: 1h
+  merchantAppUrl: http://localhost:3000

@@ -1,0 +1,4 @@
+# Overtime request windows (PRD 3.6). Per-tenant rules (minimum, caps, rounding) are stored in the database.
+overtime:
+  requestAheadDays: 60 # a pre-approval request may be for today up to 60 days ahead
+  claimBackDays: 7 # a post-claim may be for a work date up to 7 days back

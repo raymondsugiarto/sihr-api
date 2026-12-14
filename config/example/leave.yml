@@ -1,0 +1,4 @@
+# Leave request rules (PRD 3.5).
+leave:
+  backdateDays: 7 # a request may start up to 7 days in the past (0 = no past dates)
+  maxRangeDays: 366 # longest span of one request

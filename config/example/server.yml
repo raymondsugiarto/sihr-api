@@ -1,0 +1,16 @@
+# Template. Copy to config/resources/ and edit per machine.
+# Any key can be overridden by env: server.rest.port -> SERVER_REST_PORT.
+server:
+  rest:
+    name: hr-api
+    env: development # development | staging | production
+    host:
+    port: 8080
+    readTimeout: 10s
+    writeTimeout: 30s
+    idleTimeout: 60s
+    shutdownTimeout: 15s
+    bodyLimitBytes: 10485760 # 10 MiB (CSV import, document upload)
+    corsOrigins:
+      - http://localhost:3000 # Merchant Portal
+      - http://localhost:3001 # SaaS Admin Portal

@@ -1,0 +1,4 @@
+storage:
+  driver: local
+  localRoot: ./tmp/storage
+  maxUploadBytes: 5242880 # 5 MiB

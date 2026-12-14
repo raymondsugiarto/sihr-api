@@ -1,0 +1,188 @@
+// Package module_test holds cross-module tests. TestTenantIsolation drives the real GORM
+// repositories in DryRun mode and asserts every statement they issue is restricted to the tenant
+// bound to the context, and that nothing runs when no tenant is bound (fail closed).
+package module_test
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yourorg/hr-api/internal/civil"
+	"github.com/yourorg/hr-api/internal/database/dbtest"
+	"github.com/yourorg/hr-api/internal/module/attendance"
+	"github.com/yourorg/hr-api/internal/module/audit"
+	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/employee"
+	"github.com/yourorg/hr-api/internal/module/leave"
+	"github.com/yourorg/hr-api/internal/module/organization"
+	"github.com/yourorg/hr-api/internal/module/overtime"
+	"github.com/yourorg/hr-api/internal/module/roster"
+	"github.com/yourorg/hr-api/internal/module/tenant"
+	"github.com/yourorg/hr-api/internal/tenancy"
+)
+
+// call is one repository operation under test.
+type call struct {
+	name string
+	fn   func(ctx context.Context) error
+}
+
+func calls(t *testing.T) ([]call, *dbtest.Recorder) {
+	t.Helper()
+	db, rec := dbtest.DryRun(t)
+	emp := employee.NewGormRepository(db)
+	att := attendance.NewGormRepository(db)
+	ros := roster.NewGormRepository(db)
+	lv := leave.NewGormRepository(db)
+	ot := overtime.NewGormRepository(db)
+	usr := auth.NewGormRepository(db)
+	aud := audit.NewGormRepository(db)
+	ten := tenant.NewGormRepository(db)
+	depts, _, locs := organization.NewGormRepositories(db)
+	d := civil.MustDate("2026-11-30")
+	now := time.Now()
+	return []call{
+		{"employee.Get", func(ctx context.Context) error { _, err := emp.Get(ctx, "e1"); return err }},
+		{"employee.List", func(ctx context.Context) error {
+			_, _, err := emp.List(ctx, employee.ListParams{Search: "a", WorkLocationID: "w1", Limit: 10})
+			return err
+		}},
+		{"employee.Create", func(ctx context.Context) error {
+			return emp.Create(ctx, employee.Employee{ID: "e1", TenantID: "tenant-B"})
+		}},
+		{"employee.Update", func(ctx context.Context) error {
+			return emp.Update(ctx, employee.Employee{ID: "e1", TenantID: "tenant-B"})
+		}},
+		{"employee.Links", func(ctx context.Context) error { _, err := emp.Links(ctx, []string{"e1"}); return err }},
+		{"employee.GetDocument", func(ctx context.Context) error { _, err := emp.GetDocument(ctx, "e1", "d1"); return err }},
+		{"attendance.GetEvent", func(ctx context.Context) error { _, err := att.GetEvent(ctx, "x"); return err }},
+		{"attendance.ListEvents", func(ctx context.Context) error {
+			_, _, err := att.ListEvents(ctx, attendance.EventFilter{Status: "pending", Limit: 5})
+			return err
+		}},
+		{"attendance.CreateEvent", func(ctx context.Context) error {
+			return att.CreateEvent(ctx, attendance.Event{ID: "x", TenantID: "tenant-B", WorkDate: d, OccurredAt: now})
+		}},
+		{"attendance.GetCorrection", func(ctx context.Context) error { _, err := att.GetCorrection(ctx, "c"); return err }},
+		{"roster.Assignments", func(ctx context.Context) error {
+			_, err := ros.Assignments(ctx, roster.AssignmentFilter{From: d, To: d.AddDays(6)})
+			return err
+		}},
+		{"roster.GetShift", func(ctx context.Context) error { _, err := ros.GetShift(ctx, "s"); return err }},
+		{"roster.Holidays", func(ctx context.Context) error { _, err := ros.Holidays(ctx, d, d); return err }},
+		{"leave.GetType", func(ctx context.Context) error { _, err := lv.GetType(ctx, "t"); return err }},
+		{"leave.TypesByIDs", func(ctx context.Context) error { _, err := lv.TypesByIDs(ctx, []string{"t"}); return err }},
+		{"leave.ListTypes", func(ctx context.Context) error {
+			_, _, err := lv.ListTypes(ctx, leave.TypeFilter{Search: "a", Limit: 5})
+			return err
+		}},
+		{"leave.CreateType", func(ctx context.Context) error {
+			return lv.CreateType(ctx, leave.Type{ID: "t", TenantID: "tenant-B"})
+		}},
+		{"leave.TypeInUse", func(ctx context.Context) error { _, err := lv.TypeInUse(ctx, "t"); return err }},
+		{"leave.GetBalance(lock)", func(ctx context.Context) error { _, err := lv.GetBalance(ctx, "e", "t", 2026, true); return err }},
+		{"leave.ListBalances", func(ctx context.Context) error {
+			_, _, err := lv.ListBalances(ctx, leave.BalanceFilter{EmployeeIDs: []string{"e"}, Year: 2026, Limit: 5})
+			return err
+		}},
+		{"leave.CreateBalance", func(ctx context.Context) error {
+			return lv.CreateBalance(ctx, leave.Balance{ID: "b", TenantID: "tenant-B"})
+		}},
+		{"leave.UpdateBalance", func(ctx context.Context) error {
+			return lv.UpdateBalance(ctx, leave.Balance{ID: "b", TenantID: "tenant-B"})
+		}},
+		{"leave.GetRequest", func(ctx context.Context) error { _, err := lv.GetRequest(ctx, "r"); return err }},
+		{"leave.ListRequests", func(ctx context.Context) error {
+			_, _, err := lv.ListRequests(ctx, leave.RequestFilter{Status: "pending", From: d, To: d, Limit: 5})
+			return err
+		}},
+		{"leave.CreateRequest", func(ctx context.Context) error {
+			return lv.CreateRequest(ctx, leave.Request{ID: "r", TenantID: "tenant-B", StartDate: d, EndDate: d},
+				[]leave.Day{{ID: "d1", TenantID: "tenant-B", LeaveDate: d}})
+		}},
+		{"leave.UpdateRequest", func(ctx context.Context) error {
+			return lv.UpdateRequest(ctx, leave.Request{ID: "r", TenantID: "tenant-B", StartDate: d, EndDate: d})
+		}},
+		{"leave.RequestDays", func(ctx context.Context) error { _, err := lv.RequestDays(ctx, "r"); return err }},
+		{"leave.DayRows", func(ctx context.Context) error {
+			_, err := lv.DayRows(ctx, leave.DayFilter{EmployeeIDs: []string{"e"}, From: d, To: d, Statuses: []string{"approved"}})
+			return err
+		}},
+		{"leave.LockEmployee", func(ctx context.Context) error { return lv.LockEmployee(ctx, "e") }},
+		{"leave.LockEmployees", func(ctx context.Context) error { return lv.LockEmployees(ctx, []string{"e"}) }},
+		{"overtime.GetRule", func(ctx context.Context) error { _, err := ot.GetRule(ctx); return err }},
+		{"overtime.CreateRule", func(ctx context.Context) error {
+			return ot.CreateRule(ctx, overtime.Rule{ID: "u", TenantID: "tenant-B"})
+		}},
+		{"overtime.UpdateRule", func(ctx context.Context) error {
+			return ot.UpdateRule(ctx, overtime.Rule{ID: "u", TenantID: "tenant-B"})
+		}},
+		{"overtime.LockRules", func(ctx context.Context) error { return ot.LockRules(ctx) }},
+		{"overtime.LockEmployee", func(ctx context.Context) error { return ot.LockEmployee(ctx, "e") }},
+		{"overtime.GetRequest", func(ctx context.Context) error { _, err := ot.GetRequest(ctx, "r"); return err }},
+		{"overtime.ListRequests", func(ctx context.Context) error {
+			_, _, err := ot.ListRequests(ctx, overtime.RequestFilter{Status: "pending", Source: "claim", From: d, To: d, Limit: 5})
+			return err
+		}},
+		{"overtime.ListRequests(all)", func(ctx context.Context) error {
+			_, _, err := ot.ListRequests(ctx, overtime.RequestFilter{EmployeeIDs: []string{"e"}, Statuses: []string{"approved"}})
+			return err
+		}},
+		{"overtime.CreateRequest", func(ctx context.Context) error {
+			return ot.CreateRequest(ctx, overtime.Request{ID: "r", TenantID: "tenant-B", WorkDate: d, StartAt: now, EndAt: now})
+		}},
+		{"overtime.UpdateRequest", func(ctx context.Context) error {
+			return ot.UpdateRequest(ctx, overtime.Request{ID: "r", TenantID: "tenant-B", WorkDate: d, StartAt: now, EndAt: now})
+		}},
+		{"overtime.Overlapping", func(ctx context.Context) error {
+			_, err := ot.Overlapping(ctx, "e", now, now.Add(time.Hour), "x")
+			return err
+		}},
+		{"auth.GetByEmail", func(ctx context.Context) error { _, err := usr.GetByEmail(ctx, "a@b.c"); return err }},
+		{"auth.GetByID", func(ctx context.Context) error { _, err := usr.GetByID(ctx, "u"); return err }},
+		{"audit.List", func(ctx context.Context) error { _, _, err := aud.List(ctx, audit.ListParams{Limit: 5}); return err }},
+		{"tenant.GetSetting", func(ctx context.Context) error { _, err := ten.GetSetting(ctx); return err }},
+		{"organization.departments.Get", func(ctx context.Context) error { _, err := depts.Get(ctx, "d"); return err }},
+		{"organization.locations.ByIDs", func(ctx context.Context) error { _, err := locs.ByIDs(ctx, []string{"w"}); return err }},
+	}, rec
+}
+
+var tenantA = regexp.MustCompile(`tenant_id = 'tenant-A'|'tenant-A'`)
+
+func TestTenantIsolation(t *testing.T) {
+	cs, rec := calls(t)
+	ctx := tenancy.WithTenant(context.Background(), "tenant-A")
+	for _, c := range cs {
+		_ = c.fn(ctx)
+		stmts := rec.Statements()
+		if len(stmts) == 0 {
+			t.Errorf("%s: no SQL captured", c.name)
+			continue
+		}
+		for _, sql := range stmts {
+			if !tenantA.MatchString(sql) {
+				t.Errorf("%s: statement not restricted to tenant-A:\n%s", c.name, sql)
+			}
+			if strings.Contains(sql, "tenant-B") {
+				t.Errorf("%s: statement leaks a client-supplied tenant:\n%s", c.name, sql)
+			}
+		}
+	}
+}
+
+func TestRepositoriesFailClosedWithoutTenant(t *testing.T) {
+	cs, rec := calls(t)
+	for _, c := range cs {
+		err := c.fn(context.Background())
+		if !errors.Is(err, tenancy.ErrNoTenant) {
+			t.Errorf("%s without tenant: err = %v, want ErrNoTenant", c.name, err)
+		}
+	}
+	if s := rec.Statements(); len(s) != 0 {
+		t.Fatalf("no SQL may run without a tenant, got %d statements: %v", len(s), s)
+	}
+}
