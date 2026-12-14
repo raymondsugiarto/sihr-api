@@ -17,6 +17,7 @@ import (
 	"github.com/yourorg/hr-api/internal/app"
 	"github.com/yourorg/hr-api/internal/authn"
 	"github.com/yourorg/hr-api/internal/tenancy"
+	"github.com/yourorg/hr-api/internal/xlsx"
 )
 
 type httpEnv struct {
@@ -247,6 +248,13 @@ func TestHTTPRequestLifecycle(t *testing.T) {
 	csv := h.json(t, http.MethodGet, "/leave-balances/export?year=2026", hr, "")
 	if csv.Status != http.StatusOK || !strings.HasPrefix(csv.ContentType, "text/csv") || !strings.HasPrefix(string(csv.Raw), "employeeNumber,") {
 		t.Errorf("csv export = %d %s %q", csv.Status, csv.ContentType, csv.Raw)
+	}
+	xl := h.json(t, http.MethodGet, "/leave-balances/export?year=2026&format=xlsx", hr, "")
+	if xl.Status != http.StatusOK || xl.ContentType != xlsx.ContentType || !bytes.HasPrefix(xl.Raw, []byte("PK")) {
+		t.Errorf("xlsx export = %d %s", xl.Status, xl.ContentType)
+	}
+	if r := h.json(t, http.MethodGet, "/leave-balances/export?format=pdf", hr, ""); r.Status != http.StatusUnprocessableEntity {
+		t.Errorf("unknown export format = %d", r.Status)
 	}
 	alloc := `{"employeeId":"emp","leaveTypeId":"` + annualID + `","year":2026,"mode":"adjust","days":1,"note":"bonus"}`
 	if r := h.json(t, http.MethodPost, "/leave-balances/allocate", hr, alloc); r.Status != http.StatusUnprocessableEntity { // employeeId is not a UUID

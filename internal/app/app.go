@@ -33,7 +33,7 @@ type App struct {
 // New wires the app. Health probes mount at the root; modules mount at /api/v1.
 func New(cfg config.Config, log *slog.Logger, health *Health, modules ...Module) *App {
 	rest := cfg.Server.Rest
-	f := fiber.New(fiber.Config{
+	fcfg := fiber.Config{
 		AppName:         rest.Name,
 		ReadTimeout:     rest.ReadTimeout,
 		WriteTimeout:    rest.WriteTimeout,
@@ -41,7 +41,13 @@ func New(cfg config.Config, log *slog.Logger, health *Health, modules ...Module)
 		BodyLimit:       rest.BodyLimitBytes,
 		ErrorHandler:    errorHandler(log),
 		StructValidator: validator.New(),
-	})
+	}
+	if rest.ProxyHeader != "" && len(rest.TrustedProxies) > 0 {
+		fcfg.ProxyHeader = rest.ProxyHeader
+		fcfg.TrustProxy = true
+		fcfg.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: rest.TrustedProxies}
+	}
+	f := fiber.New(fcfg)
 
 	// Order matters:
 	//   requestid -> every later log line and error carries the ID

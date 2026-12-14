@@ -147,7 +147,7 @@ func (h *Handler) exportCSV(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return response.File(c, "employees.csv", "text/csv; charset=utf-8", body)
+	return response.Export(c, "employees.csv", body)
 }
 
 func upload(c fiber.Ctx) (Upload, func(), error) {

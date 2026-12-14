@@ -28,6 +28,54 @@ func (h *Handler) login(c fiber.Ctx) error {
 	return response.OK(c, out)
 }
 
+func (h *Handler) setupTwoFactor(c fiber.Ctx) error {
+	var in SetupTwoFactorInput
+	if err := c.Bind().Body(&in); err != nil {
+		return err
+	}
+	out, err := h.svc.SetupTwoFactor(c.Context(), in)
+	if err != nil {
+		return err
+	}
+	return response.OK(c, out)
+}
+
+func (h *Handler) enableTwoFactor(c fiber.Ctx) error {
+	var in EnableTwoFactorInput
+	if err := c.Bind().Body(&in); err != nil {
+		return err
+	}
+	out, err := h.svc.EnableTwoFactor(c.Context(), in)
+	if err != nil {
+		return err
+	}
+	return response.OK(c, out)
+}
+
+func (h *Handler) verifyTwoFactor(c fiber.Ctx) error {
+	var in VerifyTwoFactorInput
+	if err := c.Bind().Body(&in); err != nil {
+		return err
+	}
+	out, err := h.svc.VerifyTwoFactor(c.Context(), in)
+	if err != nil {
+		return err
+	}
+	return response.OK(c, out)
+}
+
+func (h *Handler) resetTwoFactor(c fiber.Ctx) error {
+	id, err := validator.PathUUID(c, "id")
+	if err != nil {
+		return err
+	}
+	out, err := h.svc.ResetTwoFactor(c.Context(), id)
+	if err != nil {
+		return err
+	}
+	return response.OK(c, out)
+}
+
 func (h *Handler) refresh(c fiber.Ctx) error {
 	var in RefreshInput
 	if err := c.Bind().Body(&in); err != nil {

@@ -96,6 +96,7 @@ type Brief struct {
 	ManagerID       string
 	DepartmentID    string
 	WorkLocationIDs []string
+	JoinDate        civil.Date
 }
 
 func strOf(p *string) string {

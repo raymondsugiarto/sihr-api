@@ -153,5 +153,5 @@ func (h *Handler) exportBalances(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return response.File(c, name, "text/csv; charset=utf-8", data)
+	return response.Export(c, name, data)
 }

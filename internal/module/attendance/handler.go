@@ -3,6 +3,7 @@ package attendance
 import (
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/yourorg/hr-api/internal/apperror"
 	"github.com/yourorg/hr-api/internal/response"
 	"github.com/yourorg/hr-api/internal/validator"
 )
@@ -62,6 +63,43 @@ func (h *Handler) getEvent(c fiber.Ctx) error {
 		return err
 	}
 	return response.OK(c, out)
+}
+
+// attachPhoto takes multipart/form-data with one "file" part.
+func (h *Handler) attachPhoto(c fiber.Ctx) error {
+	id, err := validator.PathUUID(c, "id")
+	if err != nil {
+		return err
+	}
+	fh, err := c.FormFile("file")
+	if err != nil {
+		return apperror.Field("file", "a photo is required (send multipart/form-data with a file part)")
+	}
+	f, err := fh.Open()
+	if err != nil {
+		return apperror.Field("file", "cannot be read")
+	}
+	defer func() { _ = f.Close() }()
+	out, err := h.svc.AttachPhoto(c.Context(), id, Upload{FileName: fh.Filename, Body: f})
+	if err != nil {
+		return err
+	}
+	return response.Created(c, out)
+}
+
+func (h *Handler) getPhoto(c fiber.Ctx) error {
+	id, err := validator.PathUUID(c, "id")
+	if err != nil {
+		return err
+	}
+	rc, ctype, err := h.svc.OpenPhoto(c.Context(), id)
+	if err != nil {
+		return err
+	}
+	c.Set(fiber.HeaderContentType, ctype)
+	c.Set("Cache-Control", "private, no-store")
+	c.Set("X-Content-Type-Options", "nosniff")
+	return c.SendStream(rc)
 }
 
 func (h *Handler) approveEvent(c fiber.Ctx) error {
@@ -131,7 +169,7 @@ func (h *Handler) exportDays(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return response.File(c, name, "text/csv; charset=utf-8", body)
+	return response.Export(c, name, body)
 }
 
 func (h *Handler) myDays(c fiber.Ctx) error {

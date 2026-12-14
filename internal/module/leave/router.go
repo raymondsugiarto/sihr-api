@@ -20,7 +20,7 @@ import (
 //	GET    /leave-balances/export             same filters, CSV
 //	POST   /leave-balances/allocate           admin, hr: set or adjust one entitlement (audited, note required)
 //	POST   /leave-balances/allocate-year      admin, hr: grant default quotas for a year
-//	POST   /leave-requests                    employee (own): JSON or multipart/form-data with an optional file
+//	POST   /leave-requests                    employee (own) or admin/hr for another employee (employeeId, optional approve): JSON or multipart/form-data with an optional file
 //	GET    /leave-requests                    admin, hr, manager (team)
 //	GET    /leave-requests/inbox              approvers: pending requests the caller can decide
 //	GET    /leave-requests/:id                owner, direct manager, admin, hr

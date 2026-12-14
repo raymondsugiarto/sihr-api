@@ -17,14 +17,18 @@ import (
 	"github.com/yourorg/hr-api/internal/authn"
 	"github.com/yourorg/hr-api/internal/database"
 	"github.com/yourorg/hr-api/internal/logger"
+	"github.com/yourorg/hr-api/internal/module/approval"
 	"github.com/yourorg/hr-api/internal/module/attendance"
 	"github.com/yourorg/hr-api/internal/module/audit"
 	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/consent"
 	"github.com/yourorg/hr-api/internal/module/employee"
 	"github.com/yourorg/hr-api/internal/module/leave"
+	"github.com/yourorg/hr-api/internal/module/notification"
 	"github.com/yourorg/hr-api/internal/module/organization"
 	"github.com/yourorg/hr-api/internal/module/overtime"
 	"github.com/yourorg/hr-api/internal/module/platform"
+	"github.com/yourorg/hr-api/internal/module/report"
 	"github.com/yourorg/hr-api/internal/module/roster"
 	"github.com/yourorg/hr-api/internal/module/tenant"
 	"github.com/yourorg/hr-api/internal/notify"
@@ -71,10 +75,17 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 
 	tx := database.NewTransactor(db)
 	refresh := authn.NewGormRefreshStore(db)
-	notifier := notify.NewLog(log, cfg.Notification.LogLinks)
+	notifier, err := newNotifier(cfg, log, notification.NewGormRepository(db))
+	if err != nil {
+		return nil, err
+	}
 
 	auditSvc := audit.NewService(audit.NewGormRepository(db), log)
-	platformSvc := platform.NewService(platform.NewGormRepository(db), refresh, platformIssuer, perIP, perAccount, cfg.Auth.Platform)
+	platformSecurity, err := platform.NewSecurity(cfg.Auth.Platform)
+	if err != nil {
+		return nil, err
+	}
+	platformSvc := platform.NewService(platform.NewGormRepository(db), refresh, platformIssuer, perIP, perAccount, cfg.Auth.Platform, platformSecurity)
 
 	tenantRepo := tenant.NewGormRepository(db)
 	tenants := tenant.NewDirectory(tenantRepo, cfg.Tenant)
@@ -99,10 +110,11 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 	leaveRepo := leave.NewGormRepository(db)
 	leaveChecker := leave.NewChecker(leaveRepo)
 	rosterSvc := roster.NewService(roster.NewGormRepository(db), tx, empSvc, tenants, leaveChecker, notifier, auditSvc)
+	consentSvc := consent.NewService(consent.NewGormRepository(db))
 	attSvc := attendance.NewService(attendance.Deps{
 		Repo: attendance.NewGormRepository(db), Tx: tx, Employees: empSvc, Locations: orgSvc, Schedule: rosterSvc,
 		Settings: tenants, Devices: authSvc, Leave: leaveChecker, Notifier: notifier, Audit: auditSvc,
-		OfflineMaxAge: cfg.Tenant.OfflineMaxAge,
+		OfflineMaxAge: cfg.Tenant.OfflineMaxAge, Files: files, MaxPhotoBytes: cfg.Storage.MaxUploadBytes, Consents: consentSvc, RequireLocationConsent: cfg.Tenant.RequireLocationConsent,
 	})
 	leaveSvc := leave.NewService(leave.Deps{
 		Repo: leaveRepo, Tx: tx, Employees: empSvc, Schedule: rosterSvc, Settings: tenants, Departments: orgSvc, Files: files,
@@ -115,6 +127,15 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 		Repo: overtime.NewGormRepository(db), Tx: tx, Employees: empSvc, Schedule: rosterSvc, Attendance: attSvc, Leave: leaveChecker,
 		Settings: tenants, Departments: orgSvc, Notifier: notifier, Audit: auditSvc,
 		Config: overtime.Config{RequestAheadDays: cfg.Overtime.RequestAheadDays, ClaimBackDays: cfg.Overtime.ClaimBackDays},
+	})
+
+	// The unified approval inbox (PRD 3.7) reads the module inboxes, so it is built after them.
+	approvalSvc := approval.NewService(leaveSvc, overtimeSvc, attSvc)
+
+	// Reports are read-only aggregates over the modules above, so they are built last.
+	reportSvc := report.NewService(report.Deps{
+		Repo: report.NewGormRepository(db), Employees: empSvc, Attendance: attSvc, Approvals: approvalSvc, Settings: tenants,
+		Departments: orgSvc, Audit: auditSvc,
 	})
 
 	return &Modules{
@@ -130,8 +151,38 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 			attendance.NewHandler(attSvc, merchantAuth),
 			leave.NewHandler(leaveSvc, merchantAuth),
 			overtime.NewHandler(overtimeSvc, merchantAuth),
+			approval.NewHandler(approvalSvc, merchantAuth),
+			report.NewHandler(reportSvc, merchantAuth),
+			notification.NewHandler(notification.NewService(notification.NewGormRepository(db)), merchantAuth),
+			consent.NewHandler(consentSvc, merchantAuth),
 		},
 	}, nil
+}
+
+// newNotifier builds the application notifier: the logging notifier wrapped by the Dispatcher
+// (in-app store, plus FCM push and SMTP email when enabled in config).
+func newNotifier(cfg config.Config, log *slog.Logger, repo notification.Repository) (notify.Notifier, error) {
+	deps := notification.DispatcherDeps{Repo: repo, Inner: notify.NewLog(log, cfg.Notification.LogLinks), Log: log}
+	if f := cfg.Notification.FCM; f.Enabled {
+		creds, err := os.ReadFile(f.CredentialsFile) //nolint:gosec // operator-configured secret file
+		if err != nil {
+			return nil, fmt.Errorf("read notification.fcm.credentialsFile: %w", err)
+		}
+		deps.Push, err = notify.NewFCM(f.ProjectID, creds, nil)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("push notifications enabled", "provider", "fcm")
+	}
+	if m := cfg.Notification.SMTP; m.Enabled {
+		var err error
+		deps.Email, err = notify.NewSMTP(notify.SMTPOptions{Host: m.Host, Port: m.Port, Username: m.Username, Password: m.Password, From: m.From, StartTLS: m.StartTLS})
+		if err != nil {
+			return nil, err
+		}
+		log.Info("email notifications enabled", "provider", "smtp")
+	}
+	return notification.NewDispatcher(deps), nil
 }
 
 // serve runs config → logger → database → modules → app → listen; on SIGINT/SIGTERM it shuts down gracefully.

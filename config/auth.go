@@ -21,11 +21,22 @@ type AuthConfig struct {
 	MerchantAppURL string `mapstructure:"merchantAppUrl"`
 }
 
-// PortalAuth is one portal's token settings.
+// PortalAuth is one portal's token settings. The last three fields apply to the platform (SaaS Admin)
+// portal only and are ignored for the merchant portal.
 type PortalAuth struct {
 	JWTSecret  string        `mapstructure:"jwtSecret"` // env only
 	AccessTTL  time.Duration `mapstructure:"accessTtl"`
 	RefreshTTL time.Duration `mapstructure:"refreshTtl"`
+
+	// TOTPKey encrypts the staff members' authenticator secrets at rest (>= 32 bytes, env only:
+	// AUTH_PLATFORM_TOTPKEY). Changing it makes every enrolled secret unreadable, so staff must re-enroll.
+	TOTPKey string `mapstructure:"totpKey"`
+	// RequireTwoFactor makes a second factor mandatory for every platform account (PRD 3.8).
+	// It must be true in production.
+	RequireTwoFactor bool `mapstructure:"requireTwoFactor"`
+	// IPAllowlist limits the platform portal to these addresses / CIDR ranges; empty = no restriction.
+	// Env: AUTH_PLATFORM_IPALLOWLIST=203.0.113.7,10.0.0.0/8
+	IPAllowlist []string `mapstructure:"ipAllowlist"`
 }
 
 // RateRule is "max attempts per window"; max 0 disables the rule.

@@ -499,6 +499,9 @@ func (s *Service) AllocateBalance(ctx context.Context, in AllocateBalanceInput) 
 // for the year. Existing balances are never touched, so the action is safe to repeat. There is no
 // pro-rating or carry-over: HR adjusts individual balances with AllocateBalance.
 func (s *Service) AllocateYear(ctx context.Context, in AllocateYearInput) (AllocateYearOutput, error) {
+	if in.CarryOver && in.CarryOverMax <= 0 {
+		return AllocateYearOutput{}, apperror.Field("carryOverMax", "set the most days that may be carried over (above 0)")
+	}
 	var types []Type
 	if in.LeaveTypeID != "" {
 		t, err := s.repo.GetType(ctx, in.LeaveTypeID)
@@ -525,9 +528,11 @@ func (s *Service) AllocateYear(ctx context.Context, in AllocateYearInput) (Alloc
 		return AllocateYearOutput{}, err
 	}
 	var ids []string
+	byID := map[string]employee.Brief{}
 	for _, b := range briefs {
 		if b.Status == employee.StatusActive {
 			ids = append(ids, b.ID)
+			byID[b.ID] = b
 		}
 	}
 	out := AllocateYearOutput{Year: in.Year}
@@ -546,14 +551,42 @@ func (s *Service) AllocateYear(ctx context.Context, in AllocateYearInput) (Alloc
 				have[b.EmployeeID+"|"+b.LeaveTypeID] = true
 			}
 		}
+		prev := map[string]Balance{}
+		if in.CarryOver {
+			for _, t := range types {
+				rows, _, err := s.repo.ListBalances(ctx, BalanceFilter{Year: in.Year - 1, TypeID: t.ID})
+				if err != nil {
+					return err
+				}
+				for _, b := range rows {
+					prev[b.EmployeeID+"|"+b.LeaveTypeID] = b
+				}
+			}
+		}
 		for _, t := range types {
 			for _, id := range ids {
 				if have[id+"|"+t.ID] {
 					out.Skipped++
 					continue
 				}
-				b := Balance{ID: uuid.NewString(), EmployeeID: id, LeaveTypeID: t.ID, BalanceYear: in.Year, Entitlement: t.DefaultAnnualQuota,
-					Note: "default annual quota", CreatedAt: now, UpdatedAt: now}
+				quota, note := t.DefaultAnnualQuota, "default annual quota"
+				if in.ProRate {
+					if q := ProRateQuota(t.DefaultAnnualQuota, byID[id].JoinDate, in.Year); q != t.DefaultAnnualQuota {
+						if q == 0 {
+							out.Skipped++ // joins after the year: nothing to grant yet
+							continue
+						}
+						quota, note = q, "pro-rated from the join month"
+						out.ProRatedRows++
+					}
+				}
+				if c := CarryOverDays(prev[id+"|"+t.ID], in.CarryOverMax); in.CarryOver && c > 0 {
+					quota += c
+					note += fmt.Sprintf(" + %s carried over from %d", num(c), in.Year-1)
+					out.CarriedDays = round2(out.CarriedDays + c)
+				}
+				b := Balance{ID: uuid.NewString(), EmployeeID: id, LeaveTypeID: t.ID, BalanceYear: in.Year, Entitlement: quota,
+					Note: note, CreatedAt: now, UpdatedAt: now}
 				if err := s.repo.CreateBalance(ctx, b); err != nil {
 					return err
 				}
@@ -570,6 +603,7 @@ func (s *Service) AllocateYear(ctx context.Context, in AllocateYearInput) (Alloc
 		typeIDs[i] = t.ID
 	}
 	_ = s.audit.Record(ctx, tableBalance, "", "allocate_year", map[string]any{"year": in.Year, "leaveTypeIds": typeIDs,
-		"departmentId": in.DepartmentID, "created": out.Created, "skipped": out.Skipped})
+		"departmentId": in.DepartmentID, "created": out.Created, "skipped": out.Skipped, "proRate": in.ProRate,
+		"carryOver": in.CarryOver, "carryOverMax": in.CarryOverMax, "carriedDays": out.CarriedDays})
 	return out, nil
 }

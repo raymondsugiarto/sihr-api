@@ -1,6 +1,6 @@
 -- =====================================================================================
 -- DEV-ONLY demo data for the HR SaaS API. Never run against staging/production.
--- Run once on a freshly migrated, empty database (all 27 migrations applied):
+-- Run once on a freshly migrated, empty database (all 31 migrations applied):
 --   psql -U postgres -d hr -f db/seed/seed_dev.sql
 --
 -- Demo logins (passwords are bcrypt-hashed below):
@@ -280,5 +280,24 @@ INSERT INTO overtime_request (id, tenant_id, employee_id, source, work_date, sta
 ('74000000-0000-4000-8000-000000000008', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', 'request', '2026-12-02',
  '2026-12-02 17:00+07', '2026-12-02 18:00+07', 60, 60, NULL, 'Review the store rosters before the holidays', 'pending',
  NULL, NULL, NULL, NULL, NULL, NULL, '2026-12-01 14:00+07', '2026-12-01 14:00+07');
+
+-- ---------- Notifications (in-app center) and location consent ----------
+-- Sample inbox of the ACME demo users. data holds deep-link ids only. Re-running is harmless (ON CONFLICT on the id).
+INSERT INTO notification (id, tenant_id, user_id, type, title, body, data, read_at, created_at, updated_at) VALUES
+('75000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000004', 'leave.reviewed',
+ 'Leave approved', 'Your leave request was approved.', '{"id":"71000000-0000-4000-8000-000000000001"}', NULL, '2026-12-03 09:00+07', '2026-12-03 09:00+07'),
+('75000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000004', 'roster.published',
+ 'Roster published', 'Your roster for next week is available.', '{}', '2026-12-02 10:00+07', '2026-12-02 09:00+07', '2026-12-02 10:00+07'),
+('75000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000002', 'overtime.submitted',
+ 'Overtime request', 'Fajar Nugroho requested overtime on 2026-12-03.', '{"id":"74000000-0000-4000-8000-000000000005","employeeId":"30000000-0000-4000-8000-000000000006"}', NULL, '2026-12-02 10:00+07', '2026-12-02 10:00+07'),
+('75000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000003', 'overtime.submitted',
+ 'Overtime request', 'Fajar Nugroho requested overtime on 2026-12-03.', '{"id":"74000000-0000-4000-8000-000000000005","employeeId":"30000000-0000-4000-8000-000000000006"}', NULL, '2026-12-02 10:00+07', '2026-12-02 10:00+07')
+ON CONFLICT (id) DO NOTHING;
+
+-- Citra accepted the location consent; Fajar has not (try tenant.requireLocationConsent=true with his account).
+INSERT INTO consent_record (id, tenant_id, user_id, employee_id, kind, policy_version, accepted_at, ip, created_at, updated_at) VALUES
+('76000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000004', '30000000-0000-4000-8000-000000000003',
+ 'location', '2026-12', '2026-11-30 07:30+07', '127.0.0.1', '2026-11-30 07:30+07', '2026-11-30 07:30+07')
+ON CONFLICT (id) DO NOTHING;
 
 COMMIT;

@@ -18,6 +18,45 @@ import (
 func newPlatformCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "platform", Short: "SaaS Admin Portal administration"}
 	cmd.AddCommand(newCreatePlatformUserCmd())
+	cmd.AddCommand(newResetTwoFactorCmd())
+	return cmd
+}
+
+// newResetTwoFactorCmd is the way back in when every super admin lost their authenticator and recovery
+// codes. It needs database access, which is the point: only an operator can run it.
+//
+//	server platform reset-two-factor --email ops@example.com
+func newResetTwoFactorCmd() *cobra.Command {
+	var email string
+	cmd := &cobra.Command{
+		Use:   "reset-two-factor",
+		Short: "Clear a platform user's second factor; the next sign-in enrolls a new one",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load()
+			if err != nil {
+				return err
+			}
+			log := logger.New(cfg.Logger.Level, cfg.Logger.Format)
+			db, err := database.Open(cmd.Context(), cfg.Database.Main, "")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = database.Close(db) }()
+			mods, err := Build(cfg, log, db)
+			if err != nil {
+				return err
+			}
+			out, err := mods.Platform.ResetTwoFactorByEmail(cmd.Context(), email)
+			if err != nil {
+				return err
+			}
+			cmd.Printf("two-factor authentication cleared for %s (%s); they enroll again at the next sign-in\n", out.Email, out.ID)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&email, "email", "", "email of the platform user (required)")
+	_ = cmd.MarkFlagRequired("email")
 	return cmd
 }
 

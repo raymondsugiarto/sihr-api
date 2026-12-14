@@ -149,3 +149,24 @@ func TestSummarizeOffDayWork(t *testing.T) {
 		t.Fatalf("summary = %+v", s)
 	}
 }
+
+func TestAggregateDaysFoldsSummariesPerEmployee(t *testing.T) {
+	start := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	days := []DayOutput{
+		{EmployeeID: "e1", EmployeeName: "Ann", Status: DayPresent, ScheduledStart: &start, IsLate: true, LateMinutes: 12, WorkedMinutes: 400},
+		{EmployeeID: "e1", EmployeeName: "Ann", Status: DayAbsent, ScheduledStart: &start, IsAbsent: true},
+		{EmployeeID: "e1", EmployeeName: "Ann", Status: DayOnLeave},
+		{EmployeeID: "e2", EmployeeName: "Bob", Status: DayPresent, ScheduledStart: &start, IsEarlyLeave: true, EarlyLeaveMinutes: 20, WorkedMinutes: 300},
+	}
+	got := AggregateDays(days, nil, "2026-12-01..2026-12-03")
+	if len(got) != 2 {
+		t.Fatalf("want 2 employees, got %d", len(got))
+	}
+	a, b := got[0], got[1]
+	if a.EmployeeID != "e1" || a.ScheduledDays != 2 || a.PresentDays != 1 || a.LateDays != 1 || a.LateMinutes != 12 || a.AbsentDays != 1 || a.LeaveDays != 1 || a.WorkedMinutes != 400 {
+		t.Errorf("e1 = %+v", a)
+	}
+	if b.EarlyLeaveDays != 1 || b.EarlyLeaveMinutes != 20 || b.Month != "2026-12-01..2026-12-03" {
+		t.Errorf("e2 = %+v", b)
+	}
+}

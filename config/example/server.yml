@@ -14,3 +14,7 @@ server:
     corsOrigins:
       - http://localhost:3000 # Merchant Portal
       - http://localhost:3001 # SaaS Admin Portal
+    # Behind a load balancer, name it here so the client address (platform IP allowlist, rate limits)
+    # is taken from the header instead of the balancer's own address. Only listed proxies are believed.
+    proxyHeader: # e.g. X-Forwarded-For
+    trustedProxies: [] # e.g. ["10.0.0.0/8"]

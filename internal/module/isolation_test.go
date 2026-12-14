@@ -16,10 +16,13 @@ import (
 	"github.com/yourorg/hr-api/internal/module/attendance"
 	"github.com/yourorg/hr-api/internal/module/audit"
 	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/consent"
 	"github.com/yourorg/hr-api/internal/module/employee"
 	"github.com/yourorg/hr-api/internal/module/leave"
+	"github.com/yourorg/hr-api/internal/module/notification"
 	"github.com/yourorg/hr-api/internal/module/organization"
 	"github.com/yourorg/hr-api/internal/module/overtime"
+	"github.com/yourorg/hr-api/internal/module/report"
 	"github.com/yourorg/hr-api/internal/module/roster"
 	"github.com/yourorg/hr-api/internal/module/tenant"
 	"github.com/yourorg/hr-api/internal/tenancy"
@@ -40,9 +43,12 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 	lv := leave.NewGormRepository(db)
 	ot := overtime.NewGormRepository(db)
 	usr := auth.NewGormRepository(db)
+	nt := notification.NewGormRepository(db)
+	cs := consent.NewGormRepository(db)
 	aud := audit.NewGormRepository(db)
 	ten := tenant.NewGormRepository(db)
 	depts, _, locs := organization.NewGormRepositories(db)
+	rpt := report.NewGormRepository(db)
 	d := civil.MustDate("2026-11-30")
 	now := time.Now()
 	return []call{
@@ -142,11 +148,85 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 			_, err := ot.Overlapping(ctx, "e", now, now.Add(time.Hour), "x")
 			return err
 		}},
+		{"notification.CreateNotifications", func(ctx context.Context) error {
+			return nt.CreateNotifications(ctx, []notification.Notification{{ID: "n", TenantID: "tenant-B", UserID: "u", CreatedAt: now}})
+		}},
+		{"notification.ListNotifications", func(ctx context.Context) error {
+			_, _, err := nt.ListNotifications(ctx, notification.ListParams{UserID: "u", UnreadOnly: true, Limit: 5})
+			return err
+		}},
+		{"notification.CountUnread", func(ctx context.Context) error { _, err := nt.CountUnread(ctx, "u"); return err }},
+		{"notification.GetNotification", func(ctx context.Context) error { _, err := nt.GetNotification(ctx, "u", "n"); return err }},
+		{"notification.MarkRead", func(ctx context.Context) error { return nt.MarkRead(ctx, "u", "n", now) }},
+		{"notification.MarkAllRead", func(ctx context.Context) error { _, err := nt.MarkAllRead(ctx, "u", now); return err }},
+		{"notification.DeviceByToken", func(ctx context.Context) error { _, err := nt.DeviceByToken(ctx, "tok"); return err }},
+		{"notification.CreateDevice", func(ctx context.Context) error {
+			return nt.CreateDevice(ctx, notification.DeviceToken{ID: "d", TenantID: "tenant-B", LastSeenAt: now})
+		}},
+		{"notification.UpdateDevice", func(ctx context.Context) error {
+			return nt.UpdateDevice(ctx, notification.DeviceToken{ID: "d", TenantID: "tenant-B", LastSeenAt: now})
+		}},
+		{"notification.DeactivateTokenElsewhere", func(ctx context.Context) error { return nt.DeactivateTokenElsewhere(ctx, "tok", now) }},
+		{"notification.DeactivateUserToken", func(ctx context.Context) error { _, err := nt.DeactivateUserToken(ctx, "u", "tok", now); return err }},
+		{"notification.DeactivateToken", func(ctx context.Context) error { return nt.DeactivateToken(ctx, "tok", now) }},
+		{"notification.ActiveTokens", func(ctx context.Context) error { _, err := nt.ActiveTokens(ctx, []string{"u"}); return err }},
+		{"notification.UsersByIDs", func(ctx context.Context) error { _, err := nt.UsersByIDs(ctx, []string{"u"}); return err }},
+		{"notification.UsersByEmployeeIDs", func(ctx context.Context) error { _, err := nt.UsersByEmployeeIDs(ctx, []string{"e"}); return err }},
+		{"notification.UsersByRoles", func(ctx context.Context) error { _, err := nt.UsersByRoles(ctx, []string{"hr"}); return err }},
+		{"consent.Create", func(ctx context.Context) error {
+			return cs.Create(ctx, consent.Record{ID: "c", TenantID: "tenant-B", AcceptedAt: now})
+		}},
+		{"consent.ListByEmployee", func(ctx context.Context) error { _, err := cs.ListByEmployee(ctx, "e"); return err }},
+		{"consent.Latest", func(ctx context.Context) error { _, err := cs.Latest(ctx, "e", "location"); return err }},
 		{"auth.GetByEmail", func(ctx context.Context) error { _, err := usr.GetByEmail(ctx, "a@b.c"); return err }},
 		{"auth.GetByID", func(ctx context.Context) error { _, err := usr.GetByID(ctx, "u"); return err }},
 		{"audit.List", func(ctx context.Context) error { _, _, err := aud.List(ctx, audit.ListParams{Limit: 5}); return err }},
 		{"tenant.GetSetting", func(ctx context.Context) error { _, err := ten.GetSetting(ctx); return err }},
 		{"organization.departments.Get", func(ctx context.Context) error { _, err := depts.Get(ctx, "d"); return err }},
+		{"report.HeadcountBy(department)", func(ctx context.Context) error {
+			_, err := rpt.HeadcountBy(ctx, report.DimDepartment, report.HeadcountFilter{Scope: report.Scope{ManagerID: "m"}, AsOf: d})
+			return err
+		}},
+		{"report.HeadcountBy(position)", func(ctx context.Context) error {
+			_, err := rpt.HeadcountBy(ctx, report.DimPosition, report.HeadcountFilter{AsOf: d})
+			return err
+		}},
+		{"report.HeadcountBy(work_location)", func(ctx context.Context) error {
+			_, err := rpt.HeadcountBy(ctx, report.DimWorkLocation, report.HeadcountFilter{AsOf: d})
+			return err
+		}},
+		{"report.HeadcountBy(employment_type)", func(ctx context.Context) error {
+			_, err := rpt.HeadcountBy(ctx, report.DimEmploymentType, report.HeadcountFilter{AsOf: d})
+			return err
+		}},
+		{"report.HeadcountBy(status)", func(ctx context.Context) error {
+			_, err := rpt.HeadcountBy(ctx, report.DimStatus, report.HeadcountFilter{AsOf: d})
+			return err
+		}},
+		{"report.Movements", func(ctx context.Context) error {
+			_, _, err := rpt.Movements(ctx, report.MovementFilter{Kind: report.Joiners, From: d.AddDays(-30), To: d, Limit: 50})
+			return err
+		}},
+		{"report.LeaveRequestCounts", func(ctx context.Context) error {
+			_, err := rpt.LeaveRequestCounts(ctx, report.LeaveFilter{From: d, To: d, LeaveTypeID: "t", DepartmentID: "d", EmployeeID: "e"})
+			return err
+		}},
+		{"report.LeaveDaysTaken", func(ctx context.Context) error {
+			_, err := rpt.LeaveDaysTaken(ctx, report.LeaveFilter{From: d, To: d})
+			return err
+		}},
+		{"report.LeaveOn", func(ctx context.Context) error {
+			_, _, err := rpt.LeaveOn(ctx, d, report.Scope{ManagerID: "m"}, 20)
+			return err
+		}},
+		{"report.OvertimeTotals", func(ctx context.Context) error {
+			_, err := rpt.OvertimeTotals(ctx, report.OvertimeFilter{From: d, To: d})
+			return err
+		}},
+		{"report.OvertimeTop", func(ctx context.Context) error {
+			_, err := rpt.OvertimeTop(ctx, report.OvertimeFilter{From: d, To: d}, 20)
+			return err
+		}},
 		{"organization.locations.ByIDs", func(ctx context.Context) error { _, err := locs.ByIDs(ctx, []string{"w"}); return err }},
 	}, rec
 }

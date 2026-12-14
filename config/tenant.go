@@ -19,4 +19,6 @@ type TenantConfig struct {
 	SessionCheck bool `mapstructure:"sessionCheck"`
 	// OfflineMaxAge is the oldest client-reported time accepted for an offline clock event.
 	OfflineMaxAge time.Duration `mapstructure:"offlineMaxAge"`
+	// RequireLocationConsent refuses clock-in/out until the employee accepted the "location" consent.
+	RequireLocationConsent bool `mapstructure:"requireLocationConsent"`
 }

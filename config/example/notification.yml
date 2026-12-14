@@ -1,3 +1,17 @@
 notification:
-  driver: log # log (MVP). Push/email providers are post-MVP.
+  driver: log # base notifier: log + in-app center (always on). Providers below are independent.
   logLinks: true # dev only: print invite/reset links to the log. Rejected in production.
+  # Push via Firebase Cloud Messaging HTTP v1. Off by default.
+  fcm:
+    enabled: false
+    projectId: ""
+    credentialsFile: "" # path to the service-account JSON key; env: NOTIFICATION_FCM_CREDENTIALSFILE (never commit the key)
+  # Email via SMTP. Off by default.
+  smtp:
+    enabled: false
+    host: ""
+    port: 587
+    username: ""
+    password: "" # secret: set NOTIFICATION_SMTP_PASSWORD by env, never in YAML
+    from: "" # e.g. "HR App <no-reply@example.com>"
+    startTls: true

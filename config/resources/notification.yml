@@ -1,3 +1,15 @@
 notification:
-  driver: log # log (MVP). Push/email providers are post-MVP.
+  driver: log # base notifier: log + in-app center (always on). Providers below are independent.
   logLinks: true # dev only: print invite/reset links to the log. Rejected in production.
+  fcm:
+    enabled: false
+    projectId: ""
+    credentialsFile: ""
+  smtp:
+    enabled: false
+    host: ""
+    port: 587
+    username: ""
+    password: ""
+    from: ""
+    startTls: true

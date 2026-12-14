@@ -27,18 +27,25 @@ type Service struct {
 	perIP   ratelimit.Limiter
 	perAcct ratelimit.Limiter
 	cfg     config.PortalAuth
+	sec     Security
 	now     func() time.Time
 }
 
-// NewService builds the service.
-func NewService(repo Repository, refresh authn.RefreshStore, issuer *authn.Issuer, perIP, perAcct ratelimit.Limiter, cfg config.PortalAuth) *Service {
-	return &Service{repo: repo, refresh: refresh, issuer: issuer, perIP: perIP, perAcct: perAcct, cfg: cfg, now: time.Now}
+// NewService builds the service. sec carries the second-factor and network rules (see NewSecurity).
+func NewService(repo Repository, refresh authn.RefreshStore, issuer *authn.Issuer, perIP, perAcct ratelimit.Limiter, cfg config.PortalAuth, sec Security) *Service {
+	return &Service{repo: repo, refresh: refresh, issuer: issuer, perIP: perIP, perAcct: perAcct, cfg: cfg, sec: sec, now: time.Now}
 }
 
 var errBadCredentials = apperror.Unauthorized("invalid email or password")
 
-// Login signs a platform staff member in.
+// Login is the first sign-in step. With the right password an enrolled account gets a challenge to
+// answer with its authenticator code (POST /platform/auth/2fa/verify); an account without a second
+// factor gets a challenge to enroll one when 2FA is mandatory, and a session straight away only when
+// it is not. Nothing but a challenge is issued before the second factor passes.
 func (s *Service) Login(ctx context.Context, in LoginInput) (LoginOutput, error) {
+	if err := s.checkNetwork(ctx); err != nil {
+		return LoginOutput{}, err
+	}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	if !s.perIP.Allow("platform:ip:"+reqmeta.From(ctx).IP) || !s.perAcct.Allow("platform:acct:"+email) {
 		return LoginOutput{}, apperror.TooMany("too many login attempts; please try again later")
@@ -52,17 +59,15 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginOutput, error)
 		return LoginOutput{}, errBadCredentials
 	}
 	s.perAcct.Reset("platform:acct:" + email)
-	now := s.now().UTC()
-	u.LastLoginAt, u.UpdatedAt = &now, now
-	if err := s.repo.UpdateUser(ctx, u); err != nil {
-		return LoginOutput{}, err
+	if u.TwoFactorEnabled() || s.sec.Required {
+		challenge, exp := s.sec.Challenger.Issue(u.ID)
+		mode := TwoFactorSetup
+		if u.TwoFactorEnabled() {
+			mode = TwoFactorVerify
+		}
+		return LoginOutput{TwoFactor: mode, ChallengeToken: challenge, ChallengeExpiresAt: &exp}, nil
 	}
-	tok, err := s.tokens(ctx, u)
-	if err != nil {
-		return LoginOutput{}, err
-	}
-	_ = s.Record(tenancy.WithPrincipal(ctx, u.Principal()), "auth.login", "platform_user", u.ID, nil)
-	return LoginOutput{TokenOutput: tok, User: toUserOutput(u)}, nil
+	return s.completeLogin(ctx, u)
 }
 
 func (s *Service) tokens(ctx context.Context, u User) (authn.TokenOutput, error) {
@@ -79,6 +84,9 @@ func (s *Service) tokens(ctx context.Context, u User) (authn.TokenOutput, error)
 
 // Refresh rotates a platform refresh token.
 func (s *Service) Refresh(ctx context.Context, in RefreshInput) (authn.TokenOutput, error) {
+	if err := s.checkNetwork(ctx); err != nil {
+		return authn.TokenOutput{}, err
+	}
 	old, fresh, err := s.refresh.Rotate(ctx, tenancy.PortalPlatform, in.RefreshToken, s.cfg.RefreshTTL)
 	if errors.Is(err, authn.ErrRefreshInvalid) || errors.Is(err, authn.ErrRefreshReused) {
 		return authn.TokenOutput{}, apperror.Unauthorized("invalid or expired refresh token")
@@ -87,7 +95,7 @@ func (s *Service) Refresh(ctx context.Context, in RefreshInput) (authn.TokenOutp
 		return authn.TokenOutput{}, err
 	}
 	u, err := s.repo.GetUser(ctx, old.UserID)
-	if err != nil || u.Status != StatusActive {
+	if err != nil || u.Status != StatusActive || s.mustEnroll(u) {
 		_ = s.refresh.Revoke(ctx, tenancy.PortalPlatform, fresh)
 		return authn.TokenOutput{}, apperror.Unauthorized("account is not active")
 	}
@@ -118,9 +126,16 @@ func (s *Service) Me(ctx context.Context) (UserOutput, error) {
 
 // CheckSession implements authn.SessionChecker for platform tokens.
 func (s *Service) CheckSession(ctx context.Context, p tenancy.Principal) error {
+	if err := s.checkNetwork(ctx); err != nil {
+		return err
+	}
 	u, err := s.repo.GetUser(ctx, p.UserID)
 	if errors.Is(err, database.ErrNotFound) || (err == nil && (u.Status != StatusActive || u.Role != p.Role)) {
 		return apperror.Unauthorized("account is not active")
+	}
+	if err == nil && s.mustEnroll(u) {
+		// A session that predates mandatory 2FA, or one whose second factor was reset, ends here.
+		return apperror.Unauthorized("two-factor authentication is required; sign in again")
 	}
 	return err
 }

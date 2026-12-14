@@ -3,6 +3,9 @@ package leave
 import (
 	"errors"
 	"fmt"
+	"math"
+
+	"github.com/yourorg/hr-api/internal/civil"
 )
 
 // Balance transitions (FR-5.5). Every method returns the new balance and leaves the receiver alone,
@@ -19,6 +22,26 @@ var ErrInsufficientBalance = errors.New("insufficient leave balance")
 // ErrBalanceDrift is returned when a release, commit or restore would make a counter negative,
 // meaning the balance was edited inconsistently with the request being processed.
 var ErrBalanceDrift = errors.New("leave balance is inconsistent with the request")
+
+// ProRateQuota is the yearly quota of an employee for the allocation year: the full quota when they
+// joined before it, nothing when they join after it, and for the join year the whole months from the
+// join month (13 - month, over 12) rounded down to a half day.
+func ProRateQuota(quota float64, join civil.Date, year int) float64 {
+	switch {
+	case join.IsZero() || join.Year < year:
+		return quota
+	case join.Year > year:
+		return 0
+	}
+	months := float64(13 - int(join.Month))
+	return math.Floor(quota*months/12*2) / 2
+}
+
+// CarryOverDays is the part of the previous year's remaining days that moves into the new year:
+// never negative, never above the cap.
+func CarryOverDays(prev Balance, max float64) float64 {
+	return round2(math.Max(0, math.Min(prev.Remaining(), max)))
+}
 
 // Reserve holds n days for a pending request.
 func (b Balance) Reserve(n float64) (Balance, error) {

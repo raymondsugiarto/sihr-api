@@ -38,20 +38,20 @@ func WorkingWeekdays(csv string) map[int]bool {
 
 // IsWorkingDay applies the counting rule to one date, in this order:
 //
-//  1. a tenant public holiday never counts;
-//  2. a published roster day off or holiday never counts;
-//  3. a published roster shift counts, even on a day outside the tenant working week
-//     (the employee is scheduled to work);
+//  1. a published roster shift counts, even on a day outside the tenant working week and even on a
+//     public holiday: the employee is scheduled to work, so leave takes that shift away;
+//  2. a tenant public holiday does not count;
+//  3. a published roster day off or holiday does not count;
 //  4. without a published assignment the tenant working week decides (tenant_setting.working_days).
 func IsWorkingDay(d civil.Date, in CountInput) bool {
-	if _, ok := in.Holidays[d]; ok {
-		return false
-	}
 	switch in.PublishedRoster[d] {
-	case roster.TypeDayOff, roster.TypeHoliday:
-		return false
 	case roster.TypeShift:
 		return true
+	case roster.TypeDayOff, roster.TypeHoliday:
+		return false
+	}
+	if _, ok := in.Holidays[d]; ok {
+		return false
 	}
 	return in.WorkingWeekdays[d.ISOWeekday()]
 }

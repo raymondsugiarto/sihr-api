@@ -2,6 +2,7 @@
 # JWT secrets MUST be overridden by env in every deployed environment:
 #   AUTH_MERCHANT_JWTSECRET=$(openssl rand -base64 48)
 #   AUTH_PLATFORM_JWTSECRET=$(openssl rand -base64 48)
+#   AUTH_PLATFORM_TOTPKEY=$(openssl rand -base64 48)   # encrypts staff authenticator secrets
 # The dev- values below are rejected when server.rest.env=production.
 auth:
   merchant:
@@ -12,6 +13,9 @@ auth:
     jwtSecret: dev-platform-secret-change-me-0123456789abcdef
     accessTtl: 10m
     refreshTtl: 12h # stricter session for SaaS staff
+    totpKey: dev-platform-totp-key-change-me-0123456789abcdef
+    requireTwoFactor: true # mandatory 2FA for every SaaS staff account; must stay true in production
+    ipAllowlist: [] # e.g. ["203.0.113.7", "10.0.0.0/8"]; empty = any address (set it in production)
   inviteTtl: 168h # 7 days
   resetTtl: 1h
   loginPerIp:

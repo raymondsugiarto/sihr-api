@@ -13,6 +13,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -142,8 +143,8 @@ func (c Config) validate() error {
 	if _, err := time.LoadLocation(c.Tenant.DefaultTimezone); err != nil || c.Tenant.DefaultTimezone == "" {
 		return fmt.Errorf("tenant.defaultTimezone %q is not a valid IANA zone", c.Tenant.DefaultTimezone)
 	}
-	if c.Notification.Driver != "log" {
-		return fmt.Errorf("notification.driver must be log, got %q", c.Notification.Driver)
+	if err := c.Notification.validate(c.Server.Rest.IsProduction()); err != nil {
+		return err
 	}
 	if c.Notification.LogLinks && c.Server.Rest.IsProduction() {
 		return errors.New("notification.logLinks writes one-time tokens to the log; it must be off in production")
@@ -171,8 +172,54 @@ func (a AuthConfig) validate(production bool) error {
 	if production && (strings.HasPrefix(m.JWTSecret, "dev-") || strings.HasPrefix(p.JWTSecret, "dev-")) {
 		return errors.New("development JWT secrets must not be used in production")
 	}
+	if len(p.TOTPKey) < 32 {
+		return errors.New("AUTH_PLATFORM_TOTPKEY must be set (>= 32 bytes): it encrypts the staff authenticator secrets")
+	}
+	if p.TOTPKey == p.JWTSecret || p.TOTPKey == m.JWTSecret {
+		return errors.New("the platform TOTP key must differ from the JWT secrets")
+	}
+	if production && strings.HasPrefix(p.TOTPKey, "dev-") {
+		return errors.New("the development TOTP key must not be used in production")
+	}
+	if production && !p.RequireTwoFactor {
+		return errors.New("auth.platform.requireTwoFactor must be true in production (PRD 3.8: mandatory 2FA)")
+	}
+	for _, entry := range p.IPAllowlist {
+		e := strings.TrimSpace(entry)
+		if e == "" {
+			continue
+		}
+		if strings.Contains(e, "/") {
+			if _, _, err := net.ParseCIDR(e); err != nil {
+				return fmt.Errorf("auth.platform.ipAllowlist entry %q is not an IP address or CIDR range", entry)
+			}
+		} else if net.ParseIP(e) == nil {
+			return fmt.Errorf("auth.platform.ipAllowlist entry %q is not an IP address or CIDR range", entry)
+		}
+	}
 	if m.AccessTTL <= 0 || m.RefreshTTL <= 0 || p.AccessTTL <= 0 || p.RefreshTTL <= 0 || a.InviteTTL <= 0 || a.ResetTTL <= 0 {
 		return errors.New("auth token TTLs must be > 0")
+	}
+	return nil
+}
+
+func (n NotificationConfig) validate(production bool) error {
+	if n.Driver != "log" {
+		return fmt.Errorf("notification.driver must be log (providers are enabled by notification.fcm / notification.smtp), got %q", n.Driver)
+	}
+	if f := n.FCM; f.Enabled && (strings.TrimSpace(f.ProjectID) == "" || strings.TrimSpace(f.CredentialsFile) == "") {
+		return errors.New("notification.fcm.projectId and notification.fcm.credentialsFile are required when notification.fcm.enabled")
+	}
+	if m := n.SMTP; m.Enabled {
+		if strings.TrimSpace(m.Host) == "" || strings.TrimSpace(m.From) == "" || m.Port <= 0 || m.Port > 65535 {
+			return errors.New("notification.smtp.host, notification.smtp.from and a valid notification.smtp.port are required when notification.smtp.enabled")
+		}
+		if (m.Username == "") != (m.Password == "") {
+			return errors.New("notification.smtp.username and notification.smtp.password must be set together")
+		}
+		if production && m.Password != "" && !m.StartTLS {
+			return errors.New("notification.smtp.startTls must be on in production when credentials are used")
+		}
 	}
 	return nil
 }

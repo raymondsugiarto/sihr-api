@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/yourorg/hr-api/internal/apperror"
 	"github.com/yourorg/hr-api/internal/database"
+	"github.com/yourorg/hr-api/internal/export"
 	"github.com/yourorg/hr-api/internal/module/audit"
 	"github.com/yourorg/hr-api/internal/module/organization"
 	"github.com/yourorg/hr-api/internal/validator"
@@ -356,16 +356,9 @@ func (s *Service) Export(ctx context.Context, in ListEmployeesInput) ([]byte, er
 	return buf.Bytes(), nil
 }
 
-var phoneLike = regexp.MustCompile(`^[+-]?[0-9 ()-]+$`)
-
 // csvSafe neutralises spreadsheet formula injection (cells starting with = + - @), except plain
 // phone-number-like values such as "+62 812-3456".
-func csvSafe(v string) string {
-	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) && !phoneLike.MatchString(v) {
-		return "'" + v
-	}
-	return v
-}
+func csvSafe(v string) string { return export.Safe(v) }
 
 // csvUnsafe reverses csvSafe on import.
 func csvUnsafe(v string) string {

@@ -12,11 +12,13 @@
 package response
 
 import (
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/yourorg/hr-api/internal/apperror"
+	"github.com/yourorg/hr-api/internal/xlsx"
 )
 
 // CodeSuccess is the code for every successful response. Error codes come from apperror.
@@ -77,6 +79,37 @@ func File(c fiber.Ctx, filename, contentType string, body []byte) error {
 	c.Attachment(filename)
 	c.Set(fiber.HeaderContentType, contentType)
 	return c.Status(fiber.StatusOK).Send(body)
+}
+
+// Export sends a table export as CSV, or as an Excel workbook with ?format=xlsx. The services
+// produce the CSV; the workbook is built from it so both formats always hold the same rows.
+// filename is the CSV name; the workbook gets the same name with .xlsx.
+func Export(c fiber.Ctx, filename string, csvBody []byte) error {
+	switch strings.ToLower(c.Query("format")) {
+	case "", "csv":
+		return File(c, filename, "text/csv; charset=utf-8", csvBody)
+	case "xlsx":
+		base := strings.TrimSuffix(filename, ".csv")
+		book, err := xlsx.FromCSV(sheetName(base), csvBody)
+		if err != nil {
+			return err
+		}
+		return File(c, base+".xlsx", xlsx.ContentType, book)
+	default:
+		return apperror.Field("format", "must be csv or xlsx")
+	}
+}
+
+// sheetName is a valid Excel sheet title (at most 31 characters, none of : \ / ? * [ ]).
+func sheetName(s string) string {
+	s = strings.NewReplacer(":", " ", "\\", " ", "/", " ", "?", " ", "*", " ", "[", " ", "]", " ").Replace(s)
+	if r := []rune(s); len(r) > 31 {
+		s = string(r[:31])
+	}
+	if strings.TrimSpace(s) == "" {
+		return "Export"
+	}
+	return s
 }
 
 // NoContent -> 204 with an empty body (DELETE).

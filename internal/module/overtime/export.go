@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
+
+	"github.com/yourorg/hr-api/internal/export"
 )
 
 // ExportSummary writes the monthly summary (same filters as Summary, every row) as CSV, the payroll
@@ -32,13 +32,6 @@ func (s *Service) ExportSummary(ctx context.Context, in SummaryInput) ([]byte, s
 	return buf.Bytes(), "overtime-summary-" + in.Month + ".csv", nil
 }
 
-var phoneLike = regexp.MustCompile(`^[+-]?[0-9 ()-]+$`)
-
 // csvSafe neutralises spreadsheet formula injection (cells starting with = + - @ or a control
 // character), except plain phone-number-like values.
-func csvSafe(v string) string {
-	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) && !phoneLike.MatchString(v) {
-		return "'" + v
-	}
-	return v
-}
+func csvSafe(v string) string { return export.Safe(v) }

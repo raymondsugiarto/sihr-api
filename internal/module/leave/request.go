@@ -38,11 +38,28 @@ func (s *Service) CreateRequest(ctx context.Context, in CreateRequestInput, file
 	if err != nil {
 		return RequestOutput{}, err
 	}
-	if p.EmployeeID == "" {
+	// HR and tenant admin may file for another employee (a phone call, a paper note). Nobody else may,
+	// and nobody approves their own request in the same call.
+	targetID := p.EmployeeID
+	onBehalf := in.EmployeeID != "" && in.EmployeeID != p.EmployeeID
+	switch {
+	case onBehalf && !p.IsHRLike():
+		return RequestOutput{}, apperror.Forbidden("only HR or a tenant admin can file leave for another employee")
+	case onBehalf:
+		targetID = in.EmployeeID
+	case in.Approve:
+		return RequestOutput{}, apperror.Field("approve", "can only be used when filing for another employee")
+	case p.EmployeeID == "":
 		return RequestOutput{}, apperror.Forbidden("your account is not linked to an employee record")
 	}
-	emp, err := s.employees.Brief(ctx, p.EmployeeID)
+	emp, err := s.employees.Brief(ctx, targetID)
+	if onBehalf && err != nil {
+		return RequestOutput{}, apperror.Field("employeeId", "employee not found")
+	}
 	if err != nil || emp.Status != employee.StatusActive {
+		if onBehalf {
+			return RequestOutput{}, apperror.Field("employeeId", "leave can only be filed for an active employee")
+		}
 		return RequestOutput{}, apperror.Forbidden("only active employees can request leave")
 	}
 	set, err := s.settings.Settings(ctx)
@@ -116,8 +133,15 @@ func (s *Service) CreateRequest(ctx context.Context, in CreateRequestInput, file
 	if err != nil {
 		return RequestOutput{}, err
 	}
-	_ = s.audit.Record(ctx, tableRequest, req.ID, "create", map[string]any{"employeeId": emp.ID, "leaveTypeId": typ.ID,
-		"startDate": start.String(), "endDate": end.String(), "days": total})
+	audit := map[string]any{"employeeId": emp.ID, "leaveTypeId": typ.ID, "startDate": start.String(), "endDate": end.String(), "days": total}
+	if onBehalf {
+		audit["filedBy"] = p.UserID
+	}
+	_ = s.audit.Record(ctx, tableRequest, req.ID, "create", audit)
+	if onBehalf && in.Approve {
+		// Filed and decided in one step: the employee is told by the approval notification.
+		return s.review(ctx, req.ID, StatusApproved, "filed by HR on behalf of the employee")
+	}
 	s.notifyApprovers(ctx, set, emp, req, typ)
 	return s.requestOutput(ctx, req, withBreakdown(days))
 }

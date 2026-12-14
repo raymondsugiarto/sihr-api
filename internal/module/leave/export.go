@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
+
+	"github.com/yourorg/hr-api/internal/export"
 )
 
 // ExportBalances writes the balance report (same filters as ListBalances, every row) as CSV. Text
@@ -42,13 +42,6 @@ func (s *Service) ExportBalances(ctx context.Context, in ListBalancesInput) ([]b
 
 func num(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-var phoneLike = regexp.MustCompile(`^[+-]?[0-9 ()-]+$`)
-
 // csvSafe neutralises spreadsheet formula injection (cells starting with = + - @ or a control
 // character), except plain phone-number-like values.
-func csvSafe(v string) string {
-	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) && !phoneLike.MatchString(v) {
-		return "'" + v
-	}
-	return v
-}
+func csvSafe(v string) string { return export.Safe(v) }

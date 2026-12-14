@@ -748,7 +748,7 @@ func (s *Service) Briefs(ctx context.Context, ids []string, departmentID, manage
 	out := make([]Brief, 0, len(rows))
 	for _, e := range rows {
 		b := Brief{ID: e.ID, EmployeeNumber: e.EmployeeNumber, FullName: e.FullName, Status: e.Status,
-			ManagerID: strOf(e.ManagerID), DepartmentID: strOf(e.DepartmentID), WorkLocationIDs: []string{}}
+			ManagerID: strOf(e.ManagerID), DepartmentID: strOf(e.DepartmentID), WorkLocationIDs: []string{}, JoinDate: e.JoinDate}
 		for _, l := range links[e.ID] {
 			b.WorkLocationIDs = append(b.WorkLocationIDs, l.WorkLocationID)
 		}

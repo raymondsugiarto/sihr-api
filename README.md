@@ -15,7 +15,7 @@ module (handler → service → repository), all responses use the JSON envelope
 ```
 cmd/server/main.go            entrypoint (Cobra root only)
 config/                       typed config + loader; example/*.yml (tracked), resources/*.yml (per machine)
-db/migrations/postgres/       27 DDL-only migrations (one table each), embedded via db/embed.go
+db/migrations/postgres/       31 DDL-only migrations (one table each), embedded via db/embed.go
 internal/
   app/                        Fiber app, middleware chain, error handler, health probes, HTTP tests
   apperror/ response/ pagination/ validator/ logger/
@@ -25,9 +25,10 @@ internal/
   civil/                      Date / TimeOfDay values (tenant-local calendar values)
   geo/                        Haversine distance and geofence matching
   ratelimit/                  fixed-window limiter (login, sign-up, password reset)
-  notify/                     Notifier port + log/no-op implementations
+  notify/                     Notifier port, log/no-op notifiers, FCM (HTTP v1) push sender, SMTP email sender
   storage/                    object-storage port + local-disk driver (no delete by design)
   reqmeta/                    request ID / IP / user agent in context (audit, sessions)
+  export/                     shared table writer: CSV (UTF-8 BOM, formula-injection safe) and XLSX
   cli/                        serve, db migrate, platform create-user
   module/
     tenant/                   sign-up, company profile, settings, plans, tenant lifecycle (SaaS Admin)
@@ -40,6 +41,10 @@ internal/
     attendance/               clock in/out, approval, corrections, day summaries, CSV export
     leave/                    leave types, balances, requests, approval, calendar + balance report, roster/attendance hook
     overtime/                 overtime rules, requests + claims, approval, monthly summary + CSV
+    notification/             in-app notification center, push device tokens, the Dispatcher (store + FCM + SMTP)
+    consent/                  privacy consent records (location) and the clock-in consent gate
+    approval/                 unified approval inbox + pending counts (read-only)
+    report/                   read-only dashboard, attendance/leave summaries, headcount, CSV/XLSX exports
     isolation_test.go         cross-module tenant isolation tests against the real repositories
 ```
 
@@ -71,20 +76,20 @@ the YAML path upper-cased with `_`: `auth.merchant.jwtSecret` → `AUTH_MERCHANT
 | `server.yml` | listener, timeouts, body limit, CORS allowlist (Merchant + SaaS Admin portals) |
 | `logger.yml` | level, format |
 | `database.yml` | PostgreSQL connection, schema, `autoMigrate` |
-| `auth.yml` | per-portal JWT secret / access TTL / refresh TTL, invite + reset TTL, rate limits, `merchantAppUrl` for links |
-| `tenant.yml` | trial days, trial employee cap, default timezone/locale, reserved codes, import row cap, `sessionCheck`, `offlineMaxAge` |
-| `notification.yml` | `driver: log`, `logLinks` (dev only, refused in production) |
+| `auth.yml` | per-portal JWT secret / access TTL / refresh TTL, invite + reset TTL, rate limits, `merchantAppUrl` for links; platform only: `totpKey` (env `AUTH_PLATFORM_TOTPKEY`), `requireTwoFactor`, `ipAllowlist` |
+| `tenant.yml` | trial days, trial employee cap, default timezone/locale, reserved codes, import row cap, `sessionCheck`, `offlineMaxAge`, `requireLocationConsent` (default `false`: when `true`, clock-in/out answers 403 `LOCATION_CONSENT_REQUIRED` until the employee accepted the `location` consent) |
+| `notification.yml` | `driver: log` (base: log + in-app center, always on), `logLinks` (dev only, refused in production); `fcm.enabled/projectId/credentialsFile` (push, off by default); `smtp.enabled/host/port/username/password/from/startTls` (email, off by default) |
 | `storage.yml` | `driver: local`, `localRoot`, `maxUploadBytes` |
 | `leave.yml` | `backdateDays` (how far in the past a request may start, default 7), `maxRangeDays` (longest request, default 366) |
 | `overtime.yml` | `requestAheadDays` (how far ahead a pre-approval request may be, default 60), `claimBackDays` (how far back a claim may reach, default 7) |
 
-Secrets (`DATABASE_MAIN_PASSWORD`, `AUTH_MERCHANT_JWTSECRET`, `AUTH_PLATFORM_JWTSECRET`) are set by env.
+Secrets (`DATABASE_MAIN_PASSWORD`, `AUTH_MERCHANT_JWTSECRET`, `AUTH_PLATFORM_JWTSECRET`, `NOTIFICATION_SMTP_PASSWORD`) are set by env; the FCM service-account key is a file referenced by `NOTIFICATION_FCM_CREDENTIALSFILE` (never committed, never logged).
 The two JWT secrets must differ and be ≥ 32 bytes; the `dev-` template values are refused when
 `server.rest.env=production`.
 
 ### Migrations
 
-`db/migrations/postgres/000001…000027_create_<table>` — one table per pair, singular snake_case
+`db/migrations/postgres/000001…000031_<verb>_<table>` — one table per pair, singular snake_case
 names, `id VARCHAR(36) PRIMARY KEY` (UUIDs minted in Go), no FK / UNIQUE / NOT NULL / CHECK /
 DEFAULT / index / trigger, `TIMESTAMPTZ` bookkeeping and `deleted_at` soft delete. Every rule those
 constraints would enforce lives in the services (validated, unit-tested).
@@ -100,7 +105,7 @@ make migrate-version / make migrate-force version=N
 this code may not write drop statements, so each `*.down.sql` is a placeholder (`SELECT 1;`). Before
 relying on `migrate-down`, the project owner should replace the body of each file with the drop of
 the table its `up.sql` creates, e.g. for `000016_create_roster_assignment.down.sql`:
-`DROP TABLE IF EXISTS roster_assignment;` (likewise for the other 26 tables).
+`DROP TABLE IF EXISTS roster_assignment;` (likewise for the other tables).
 
 ## API
 
@@ -127,7 +132,9 @@ tokens (SaaS staff) use different signing keys and audiences; neither is accepte
 | 1.5 / 3.6 | `POST /users/:id/reset-device` | tenant_admin, hr |
 | 1.6 | `GET /settings`, `PUT /settings` — timezone, locale, working week, attendance & roster policy | any role / tenant_admin |
 | 2.8 | `GET /audit-logs` | tenant_admin, hr |
-| 3.8 | `POST /platform/auth/login`, `/refresh`, `/logout`, `GET /platform/auth/me` | SaaS staff |
+| 3.8 | `POST /platform/auth/login` `{email,password}` — password step only; see "Platform security" below | SaaS staff |
+| 3.8 | `POST /platform/auth/2fa/setup` `{challengeToken}`, `POST /platform/auth/2fa/enable` `{challengeToken,code}`, `POST /platform/auth/2fa/verify` `{challengeToken,code \| recoveryCode}` | challenge holder |
+| 3.8 | `POST /platform/auth/refresh`, `/logout`, `GET /platform/auth/me`; `POST /platform/users/:id/reset-two-factor` | SaaS staff; super_admin |
 | 1.7 / 3.8 | `GET /platform/tenants` (with employee counts only), `POST /platform/tenants`, `GET /platform/tenants/:id` | all staff / super_admin |
 | 3.8 lifecycle | `POST /platform/tenants/:id/status` `{status: active\|suspended\|terminated, reason}` | super_admin |
 | 1.7 | `PUT /platform/tenants/:id/plan` `{planId, maxEmployees?}` | super_admin, finance |
@@ -157,7 +164,7 @@ status, terminationDate`. Required: `employeeNumber, fullName, joinDate, employm
 | FR | Endpoint | Who |
 |---|---|---|
 | 3.1–3.6, 3.10 | `POST /attendance/clock-in`, `POST /attendance/clock-out` `{latitude, longitude, accuracyMeters, deviceId, isMockLocation, reason?, offline?, clientTime?}` | any role linked to an active employee |
-| 3.4/3.5 | `GET /attendance-events?status=pending` (approval inbox), `GET /attendance-events/:id`, `POST /attendance-events/:id/approve` `{note?}`, `POST /attendance-events/:id/reject` `{note}` | admin, hr, manager (team) |
+| 3.4/3.5 | `GET /attendance-events?status=pending` (approval inbox), `GET /attendance-events/:id`, `POST /attendance-events/:id/photo` (multipart `file`; JPEG/PNG/WebP sniffed from the bytes, at most `storage.maxUploadBytes`, only by the employee who clocked, once, within 24 h) and `GET /attendance-events/:id/photo` (same visibility as the event), `POST /attendance-events/:id/approve` `{note?}`, `POST /attendance-events/:id/reject` `{note}` | admin, hr, manager (team) |
 | 3.7/3.9 | `GET /attendance-days?date=` \| `?startDate&endDate` \| `?view=monthly&month=YYYY-MM` (`&employeeId&departmentId&status`) | admin, hr, manager |
 | 3.9 | `GET /attendance-days/export` (same query, CSV, tenant-local times) | admin, hr, manager |
 | 3.8 | `POST /attendance-corrections`, `GET /attendance-corrections`, `POST /attendance-corrections/:id/approve`, `/reject`, `/cancel` | employee / approvers / owner |
@@ -187,10 +194,10 @@ All dates are tenant-local `yyyy-MM-dd`; quotas and balances are in days (steps 
 | 5.1 | `GET /leave-types` (`?search&activeOnly`), `GET /leave-types/:id` | any tenant role |
 | 5.1 | `POST /leave-types`, `PUT /leave-types/:id` `{code,name,description?,isPaid,defaultAnnualQuota,requiresAttachment,allowHalfDay,isActive?}`, `DELETE /leave-types/:id` (soft, 409 once balances or requests exist) | admin, hr |
 | 5.2 | `GET /me/leave-balances?year=` — `{entitlement, used, pending, remaining}` per type | own |
-| 5.2 / 5.7 | `GET /leave-balances` (`?year&departmentId&employeeId&leaveTypeId`) — the balance report; `GET /leave-balances/export` (same filters, CSV) | admin, hr; manager (direct reports) |
+| 5.2 / 5.7 | `GET /leave-balances` (`?year&departmentId&employeeId&leaveTypeId`) — the balance report; `GET /leave-balances/export` (same filters, `?format=csv\|xlsx`) | admin, hr; manager (direct reports) |
 | 5.2 | `POST /leave-balances/allocate` `{employeeId,leaveTypeId,year,mode:set\|adjust,days,note}` — manual set / adjust, note mandatory, audited | admin, hr |
-| 5.2 | `POST /leave-balances/allocate-year` `{year,leaveTypeId?,departmentId?}` — grants the types' default quota to active employees without a balance for the year (never overwrites) | admin, hr |
-| 5.3 | `POST /leave-requests` — JSON `{leaveTypeId,startDate,endDate,startHalfDay?,endHalfDay?,reason}`, or `multipart/form-data` with the same fields plus an optional `file` (PDF/JPEG/PNG) | employee (own) |
+| 5.2 | `POST /leave-balances/allocate-year` `{year,leaveTypeId?,departmentId?,proRate?,carryOver?,carryOverMax?}` — grants the types' default quota to active employees without a balance for the year (never overwrites); `proRate` gives people who joined that year the whole months from their join month (rounded down to half a day) and nobody who joins later; `carryOver` adds the previous year's remaining days up to `carryOverMax` (required, above 0) | admin, hr |
+| 5.3 | `POST /leave-requests` — JSON `{leaveTypeId,startDate,endDate,startHalfDay?,endHalfDay?,reason}`, or `multipart/form-data` with the same fields plus an optional `file` (PDF/JPEG/PNG). HR and tenant admin may add `employeeId` to file for someone else, and `approve: true` to approve it in the same call (never their own request); the audit entry records who filed it | employee (own); admin, hr (on behalf) |
 | 5.3 | `GET /me/leave-requests` (`?status&startDate&endDate`), `GET /leave-requests/:id` (with the per-day `breakdown`), `GET /leave-requests/:id/attachment` | owner; direct manager, hr, admin |
 | 5.4 | `GET /leave-requests` (`?status&employeeId&departmentId&leaveTypeId&startDate&endDate`) | admin, hr; manager (direct reports) |
 | 5.4 / 3.7 | `GET /leave-requests/inbox` — pending requests the caller can decide, oldest first (the leave part of the approval inbox) | admin, hr, manager |
@@ -276,7 +283,7 @@ A request carries `employeeNumber`, `employeeName`, `source`, `workDate`, `start
     revokes sessions. `DELETE /employees/:id` is a soft delete (prefer termination).
 13. CSV import is **all-or-nothing upsert by employeeNumber**, max 5 000 rows; all row errors are
     returned at once as `row N: field` validation details; managers may reference rows in the same file.
-    Export neutralises spreadsheet formula injection. **Excel (.xlsx) import/export is skipped** (CSV only).
+    Export neutralises spreadsheet formula injection. Every table export also accepts `?format=xlsx` (employees, attendance days, leave balances, overtime summary): the Excel file is built from the same CSV (`internal/xlsx`, `excelize`), so both always hold the same rows; numbers become numeric cells, identifiers with leading zeros stay text and nothing is written as a formula. **Excel import is skipped** (CSV only).
 14. Self-service edits are limited to phone, address and photo; every change is diffed into the audit log.
 15. Documents (FR-2.7) are stored through the `storage.Storage` interface with a local-disk driver
     (S3 is a drop-in). Deleting a document soft-deletes the metadata; files are never hard-deleted.
@@ -378,9 +385,13 @@ A request carries `employeeNumber`, `employeeName`, `source`, `workDate`, `start
 37. **Reports**: calendar rows come from `leave_request_day` joined to its request (status read from the
     request, no copy); the balance report lists existing balance rows only (unpaid / unlimited types have
     none). CSV cells starting with `= + - @` are prefixed with `'` (phone-number-like values excepted).
-38. **Rule-based accrual** is limited to `allocate-year` (default quota, active employees, skip existing, one
-    transaction, audited). No monthly accrual, pro-rating for mid-year joiners or carry-over: HR uses
-    `allocate` with `mode: adjust`.
+38. **Rule-based accrual** is `allocate-year` (default quota, active employees, skip existing, one
+    transaction, audited), with optional pro-rating for people who joined that year and carry-over of unused
+    days up to a cap. There is no monthly accrual (the whole year is granted up front) and carried days do not
+    expire: HR uses `allocate` with `mode: adjust` for anything else.
+39. **Public holiday on a rostered shift counts as leave.** A published roster *shift* takes precedence over a
+    public holiday, because the employee was due to work. A holiday without a shift, a roster day off and a
+    roster holiday still do not count.
 
 **Overtime**
 39. **Pre-approval vs post-claim (open question)**: both are supported with `source`. `request` (default) is
@@ -437,22 +448,146 @@ A request carries `employeeNumber`, `employeeName`, `source`, `workDate`, `start
     department and employee; CSV cells starting with `= + - @` are prefixed with `'`. No payroll calculation.
     Aggregation happens in the service over the month's approved rows, which is fine at MVP scale.
 
+### 3.7 Reports and dashboard
+
+Module `internal/module/report`: read-only, no tables, no migration. All endpoints are for admin, hr and
+manager (direct reports only); employees get 403 and platform (SaaS admin) tokens cannot authenticate (401).
+
+| Endpoint | Notes |
+|---|---|
+| `GET /reports/dashboard?date=YYYY-MM-DD` | headcount (total, active, by status, top 8 departments), today's attendance (`scheduled, present, late, absent, onLeave, pendingApproval`), late list (20, most minutes first), pending approval counts, leave today (count + 20), overtime of the month (approved paid hours, top 20). `date` defaults to today in the tenant time zone |
+| `GET /reports/attendance-summary?from&to[&departmentId&employeeId&page&pageSize]` | per employee over at most 62 days, plus `totals` over all matching employees |
+| `GET /reports/attendance-summary/export?...&format=csv\|xlsx` | same filters, every employee plus a Total row |
+| `GET /reports/leave-summary?from&to[&leaveTypeId&departmentId&employeeId&page&pageSize]` | per employee and leave type over at most 366 days: requests by status (overlapping the range) and approved `daysTaken` inside it; `totals` |
+| `GET /reports/leave-summary/export?...&format=csv\|xlsx` | same filters |
+| `GET /reports/headcount?asOf=YYYY-MM-DD` | employees employed on `asOf` by department, position, primary work location, employment type and (current) status, plus joiners and leavers of the last 30 days |
+| `GET /reports/headcount/export?asOf&format=csv\|xlsx` | flat `section,id,name,count` table |
+
+Design notes: counts are `GROUP BY` queries in the report repository (tenant-scoped, date-bounded, no new
+indexes). Attendance figures reuse `attendance.Service.ComputeDays` (the same late / absent / on-leave /
+pending rules as `GET /attendance-days`), computed 200 employees at a time so memory stays bounded;
+pending approvals reuse `approval.Service.Counts`. Exports are written by `internal/export`: CSV with a UTF-8
+BOM and cells starting with `= + - @` prefixed with `'`, or XLSX (excelize stream writer, text and numbers
+only, never formulas); an export over 50,000 rows is refused with 400 instead of truncated; every export is
+recorded in the audit trail. Filenames are `<report>_<from>_<to>.csv|xlsx` and contain no tenant data.
+The existing `GET /overtime-summary/export` and `GET /leave-balances/export` already accept `?format=xlsx`.
+
+### 3.7 Cross-cutting: unified approval inbox
+
+| Endpoint | Who |
+|---|---|
+| `GET /approvals` (`?kind=leave\|overtime\|attendance_event\|attendance_correction&page&pageSize`) — pending items from the four module inboxes, oldest first, `{kind,id,employeeId,employeeName,summary,submittedAt}` | admin, hr, manager (team) |
+
+Read-only: each source applies its own visibility and approver rules, and decisions stay in the owning
+module (`/leave-requests/:id/approve`, `/overtime-requests/:id/approve`, `/attendance-events/:id/approve`,
+`/attendance-corrections/:id/approve`). `total` is the exact sum of the source totals. Without `kind` the
+merged list only pages through its first 100 items (400 beyond that); filter by `kind` for deeper pages.
+
+### 3.7 Cross-cutting: notifications and consent
+
+All endpoints below take the normal merchant bearer token and work for every role (merchant staff and
+mobile employees). A user only ever sees and changes their own rows; another user's id is answered `404`.
+
+| Endpoint | Request | Response `data` |
+|---|---|---|
+| `GET /notifications` | `?unreadOnly=true&page&pageSize` (newest first) | `{items:[{id,type,title,body,data:{id?,employeeId?},readAt\|null,createdAt}], pagination}` |
+| `GET /notifications/unread-count` | | `{count}` |
+| `POST /notifications/:id/read` | no body; idempotent | the notification with `readAt` set; `404` when it is not the caller's |
+| `POST /notifications/read-all` | no body | `{updated}` |
+| `POST /devices` | `{token, platform: android\|ios, appVersion?}`; register or refresh, idempotent by token | `{id, platform, appVersion, lastSeenAt}` (the token is never returned) |
+| `POST /devices/unregister` | `{token}` | `{unregistered: bool}` (soft delete; unknown token is not an error) |
+| `POST /consents` | `{kind: "location", policyVersion}` | `{id, kind, policyVersion, acceptedAt}`; `201` when new, `200` when that version was already the latest |
+| `GET /consents/me` | | `{items:[{id,kind,policyVersion,acceptedAt}], pagination}` latest record per kind |
+
+`type` is one of the `notify.Type*` values (`leave.submitted`, `leave.reviewed`, `overtime.submitted`,
+`attendance.pending_approval`, `roster.published`, ...). `data` carries deep-link ids only. Push payloads
+(FCM `data`) are `{type, id?, employeeId?, notificationId}`; the notification text is the push title/body.
+
+Decisions:
+
+- **One Notifier, three sinks.** `notification.Dispatcher` wraps the logging notifier: every message is logged,
+  then resolved to active tenant users (`UserIDs`, `EmployeeIDs`, `Roles`, de-duplicated, same tenant only), one
+  `notification` row is stored per user, a push goes to each of their active `device_token`s (when FCM is on)
+  and an email to the users with an address for the allow-listed types `leave.reviewed`, `overtime.reviewed`,
+  `attendance.correction_reviewed`, `roster.published` (when SMTP is on).
+- **Links are email-only.** `account.invite` and `account.password_reset` are only emailed to `Message.Email`
+  (with the link); they are never stored in the center, never pushed, never logged unless `logLinks` is on.
+  `Message.Data` is filtered to `id` and `employeeId` before it is stored or pushed.
+- **Failures never reach the caller.** `Notify` always returns nil: store, FCM and SMTP errors are logged
+  (no tokens, no secrets) and delivery continues. FCM "unregistered / invalid token" answers deactivate the token.
+  The dispatcher uses its own context and connection (tenant bound, 20 s budget), not the caller's transaction,
+  so a failed insert cannot poison a business transaction. Push and email run with at most 8 concurrent sends and are
+  awaited before `Notify` returns (no background goroutines); with providers off the cost is one lookup and one insert.
+- **Device tokens.** A token is unique among live rows of a tenant; registering it again by another user of the same
+  company moves it, and registering it in another company deactivates it there (shared device). The mobile app should
+  call `POST /devices` after sign-in and on every FCM token refresh, and `POST /devices/unregister` on sign-out.
+- **Consent.** `consent_record` is an append-only history; the latest record per kind is the state. Only
+  `kind=location` exists. With `tenant.requireLocationConsent=true`, `POST /attendance/clock-in|clock-out` return
+  `403` with `code: "LOCATION_CONSENT_REQUIRED"` until the employee has accepted any `location` version; the default
+  is off. A new policy version does not re-block clock-in (only "never accepted" does); the mobile app compares
+  `policyVersion` with its current text and asks again.
+
+### 3.8 Platform security (SaaS Admin)
+
+**Mandatory 2FA (TOTP, RFC 6238).** `POST /platform/auth/login` with the right password never returns
+tokens when a second factor applies. It returns `{twoFactor: "verify" | "setup", challengeToken,
+challengeExpiresAt}`; the challenge is an HMAC-signed, stateless, 5-minute value that opens only the
+`/platform/auth/2fa/*` endpoints.
+
+- `verify` (account already enrolled): `POST /2fa/verify` with the authenticator `code` or one single-use
+  `recoveryCode` returns the normal session (`accessToken`, `refreshToken`, `user`).
+- `setup` (not enrolled, `requireTwoFactor: true`): `POST /2fa/setup` returns `{secret, otpauthUri}`;
+  `POST /2fa/enable` with the first code turns 2FA on and returns the session plus **8 recovery codes, shown
+  once** (stored as SHA-256 hashes). Without it the account cannot hold a session: `CheckSession` and
+  `refresh` also refuse an unenrolled account, so sessions that predate the rule end at once.
+- A code works once (the last accepted 30 s step is stored), codes are throttled with the login limiter
+  (5 attempts / 15 min per account, then 429), and every failure, enrollment, recovery-code use and reset is
+  written to the platform audit log (`auth.2fa_failed`, `auth.2fa_enabled`, `auth.2fa_recovery_used`,
+  `platform_user.two_factor_reset`).
+- The TOTP secret is stored encrypted (AES-256-GCM, key from `AUTH_PLATFORM_TOTPKEY`, >= 32 bytes, not the JWT
+  secret). Rotating the key makes enrolled secrets unreadable, so staff must be reset and re-enroll.
+- Lost phone *and* recovery codes: a super admin calls `POST /platform/users/:id/reset-two-factor` (clears the
+  factor, revokes the account's sessions). If every super admin is locked out, an operator runs
+  `server platform reset-two-factor --email ops@example.com` against the database.
+- Production refuses to start with `auth.platform.requireTwoFactor: false` or a `dev-` TOTP key. The seeded
+  dev staff (`db/seed/seed_dev.sql`) simply enroll at their first sign-in.
+- Migration `000031_add_platform_user_two_factor` adds `totp_secret`, `totp_enabled_at`, `totp_last_step` and
+  `recovery_codes` to `platform_user`. Like the others, its `.down.sql` is a placeholder: the owner adds the
+  statements that remove those four columns (see Migrations).
+
+**IP allowlist.** `auth.platform.ipAllowlist` (addresses or CIDR ranges; env
+`AUTH_PLATFORM_IPALLOWLIST=203.0.113.7,10.0.0.0/8`) limits the platform portal. It is checked on login, the 2FA
+steps, refresh **and on every authenticated platform request** (so a stolen token is useless elsewhere), and
+answers 403. Empty = no restriction (set it in production). The client address is the TCP peer unless the
+server is told which proxy to believe: behind a load balancer set `server.rest.proxyHeader`
+(e.g. `X-Forwarded-For`) and `server.rest.trustedProxies`, otherwise every request appears to come from the
+balancer.
+
+**Stricter session.** Platform access tokens live 10 minutes and refresh tokens 12 hours
+(`auth.platform.accessTtl` / `refreshTtl`, against 15 min / 30 days for the Merchant Portal); refresh tokens
+rotate and a reused one revokes every session of that account. There is no absolute session cap beyond the
+refresh lifetime of each token.
+
 ## Not built (stubs / skipped)
 
+- A dedicated dashboard endpoint: the merchant dashboard composes the existing list endpoints (employees,
+  attendance days, leave calendar, overtime summary, `/approvals`) in the browser. The platform (SaaS Admin)
+  dashboard of 3.8 is still not built.
+
 - Shift swap (FR-4.7) — post-MVP, skipped as instructed.
-- Excel import/export (CSV only); attendance proof-photo upload endpoint.
-- SaaS Admin: mandatory 2FA, IP allowlist, impersonation, announcements, invoices/billing, platform
-  dashboard (3.8 items outside 3.1–3.4).
-- Real push/email delivery (log notifier), S3 storage driver, Redis-backed rate limiter.
+- Excel *import* (exports are CSV or `?format=xlsx`); mobile upload of the attendance proof photo (the endpoint exists).
+- SaaS Admin: impersonation, announcements, invoices/billing, platform dashboard. 2FA enrollment shows the key
+  and an `otpauth://` link but no QR code image; the IP allowlist is deploy-time config, not editable in the
+  portal; denied-network attempts are not audit-logged.
+- APNs direct push (iOS receives pushes through FCM), email templates / localisation, notification preferences and quiet hours, email for users without an account, retention / pruning of old notifications and consent withdrawal, a real SMTP/FCM integration test (both providers are only tested against local fakes), S3 storage driver, Redis-backed rate limiter.
 - SSO, custom roles, subdomain/email-only tenant discovery (post-MVP per PRD).
-- Leave: optional HR second approval level, monthly accrual / pro-rating / carry-over, leave on behalf of an
-  employee by HR, public-holiday work-leave rules (leave on a roster shift that falls on a public holiday is not
-  counted), push/email delivery of leave notifications (log notifier only), attachment upload as a separate
-  step, leave reports beyond the calendar and the balance report/CSV (no Excel).
+- Leave: optional HR second approval level, monthly accrual and expiry of carried-over days, attachment upload as
+  a separate step, leave reports beyond the calendar and the balance report. HR may file on behalf only within the
+  normal backdating window (`leave.backdateDays`).
 - Overtime: optional HR second approval level, automatic post-verification of pre-approved requests against
   attendance, a real payroll month lock (the closed-month rule is "before the current month"), per-tenant request
   windows, overtime before the shift start, overtime multipliers / pay rates, public-holiday rate rules,
-  overtime balance or compensatory time off, Excel export, delivery of overtime notifications (log notifier only).
+  overtime balance or compensatory time off.
 - `scripts/seed.sh` (API-based seeder) was not extended for leave; `db/seed/seed_dev.sql` has the demo data.
 - Rollback SQL in `*.down.sql` (owner action, see Migrations).
 
@@ -464,4 +599,4 @@ shifts, late/early/absent computation incl. grace and cross-midnight shifts, shi
 warnings, template cycles, company-code validation, tenant lifecycle and employee cap, sign-up,
 login/enumeration/suspension/rate-limit/device-binding/invite flows, leave (working-day counting incl. holidays, half days, cross-year and roster day offs; balance reserve/commit/release/restore; overlap detection; approver and cancel rules; allocation; calendar scoping; CSV safety; overtime (rounding, cross-midnight durations, minimum / daily / monthly caps at submit and approval, claim-vs-attendance, overlap, leave days, approver and cancel rules incl. closed months, `canDecide` / `canCancel`, summary and CSV, HTTP RBAC and envelope); the roster `leave_conflict` and attendance `on_leave` integration with the real services; HTTP RBAC, multipart upload and envelope), JWT issuing/verification and portal
 separation, CSV import parsing and formula-injection safety, tenant isolation of the data layer, and HTTP
-envelope/auth/RBAC behaviour. Repository integration tests against a live PostgreSQL are not included.
+envelope/auth/RBAC behaviour; notifications (recipient resolution by user / employee / role, de-duplication, tenant isolation, own-rows-only read/mark-read, email-only link types, data allow-list, email allow-list, failure isolation, invalid-token deactivation), device-token register/refresh/move/unregister incl. cross-tenant, FCM (JWT signing, token caching, error mapping) and SMTP (envelope, auth, header-injection safety) against local fake servers, consent history and the clock-in consent gate, and notification config validation. FCM and SMTP are not exercised against the real services. Repository integration tests against a live PostgreSQL are not included.

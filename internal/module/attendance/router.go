@@ -13,6 +13,8 @@ import (
 //	POST /attendance/clock-out                       any role linked to an active employee
 //	GET  /attendance-events                          admin, hr, manager (team) — ?status=pending is the approval inbox
 //	GET  /attendance-events/:id                      admin, hr, manager (team), owner
+//	POST /attendance-events/:id/photo                owner, within 24h, once: multipart "file" (JPEG/PNG/WebP)
+//	GET  /attendance-events/:id/photo                same visibility as the event
 //	POST /attendance-events/:id/approve              approver (see approverMode)
 //	POST /attendance-events/:id/reject               approver; note required
 //	GET  /attendance-days                            admin, hr, manager — ?date= | ?startDate&endDate | ?view=monthly&month=
@@ -34,6 +36,8 @@ func (h *Handler) RegisterRoutes(r fiber.Router) {
 	ev := r.Group("/attendance-events", h.auth)
 	ev.Get("/", staff, h.listEvents)
 	ev.Get("/:id", h.getEvent)
+	ev.Post("/:id/photo", h.attachPhoto)
+	ev.Get("/:id/photo", h.getPhoto)
 	ev.Post("/:id/approve", staff, h.approveEvent)
 	ev.Post("/:id/reject", staff, h.rejectEvent)
 

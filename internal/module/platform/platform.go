@@ -30,7 +30,17 @@ type User struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	DeletedAt    *time.Time
+
+	// Two-factor authentication (migration 000031). The secret is sealed (authn.SecretBox); the
+	// recovery codes are a JSON array of SHA-256 hashes. TOTPEnabledAt nil = not enrolled.
+	TOTPSecret    string     `gorm:"column:totp_secret"`
+	TOTPEnabledAt *time.Time `gorm:"column:totp_enabled_at"`
+	TOTPLastStep  int64      `gorm:"column:totp_last_step"`
+	RecoveryCodes string     `gorm:"column:recovery_codes"`
 }
+
+// TwoFactorEnabled reports whether the account has finished enrolling a second factor.
+func (u User) TwoFactorEnabled() bool { return u.TOTPEnabledAt != nil }
 
 // Principal is the token subject for u.
 func (u User) Principal() tenancy.Principal {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -70,8 +71,20 @@ func (f fakeEmployees) Brief(_ context.Context, id string) (employee.Brief, erro
 	}
 	return b, nil
 }
-func (f fakeEmployees) Briefs(context.Context, []string, string, string) ([]employee.Brief, error) {
-	return nil, nil
+
+// Briefs honours the id and manager filters like the real service (department is not modelled).
+func (f fakeEmployees) Briefs(_ context.Context, ids []string, _ string, managerID string) ([]employee.Brief, error) {
+	var out []employee.Brief
+	for _, b := range f.m {
+		if len(ids) > 0 && !slices.Contains(ids, b.ID) {
+			continue
+		}
+		if managerID != "" && b.ManagerID != managerID {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out, nil
 }
 
 type fakeLocations struct{}

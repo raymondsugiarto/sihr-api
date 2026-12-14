@@ -8,3 +8,4 @@ tenant:
   importMaxRows: 5000
   sessionCheck: true
   offlineMaxAge: 72h
+  requireLocationConsent: false # true: clock-in/out is refused (403 LOCATION_CONSENT_REQUIRED) until the employee accepted the location consent (POST /consents)

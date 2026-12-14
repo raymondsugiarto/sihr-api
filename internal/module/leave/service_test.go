@@ -1018,3 +1018,144 @@ func TestLeaveTypeRules(t *testing.T) {
 		t.Fatalf("delete type in use = %v", err)
 	}
 }
+
+// ---- filed on behalf of an employee ----
+
+func TestHRFilesOnBehalfAndApprovesInOneStep(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.allocate("emp", annualID, 2026, 12)
+	in := req(annualID, "2026-12-01", "2026-12-02")
+	in.EmployeeID, in.Approve = "emp", true
+	out, err := e.svc.CreateRequest(as("hr", tenancy.RoleHR), in, nil)
+	if err != nil || out.Status != StatusApproved || out.EmployeeID != "emp" {
+		t.Fatalf("on behalf = %+v, %v", out, err)
+	}
+	if b := e.balance(t, "emp", annualID, 2026); b.Used != 2 || b.Pending != 0 {
+		t.Fatalf("balance = %+v", b)
+	}
+	last := e.notes.msgs[len(e.notes.msgs)-1]
+	if last.Type != notify.TypeLeaveReviewed || !slices.Contains(last.EmployeeIDs, "emp") {
+		t.Fatalf("the employee must be told: %+v", last)
+	}
+}
+
+func TestHROnBehalfWithoutApproveStaysPendingForReview(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.allocate("emp", annualID, 2026, 12)
+	in := req(annualID, "2026-12-01", "2026-12-01")
+	in.EmployeeID = "emp"
+	out, err := e.svc.CreateRequest(as("hr", tenancy.RoleHR), in, nil)
+	if err != nil || out.Status != StatusPending {
+		t.Fatalf("on behalf = %+v, %v", out, err)
+	}
+	if b := e.balance(t, "emp", annualID, 2026); b.Pending != 1 {
+		t.Fatalf("days must be reserved: %+v", b)
+	}
+}
+
+func TestOnBehalfRules(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.allocate("emp", annualID, 2026, 12)
+	e.allocate("hr", annualID, 2026, 12)
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		emp  string
+		appr bool
+		want int
+	}{
+		"a manager cannot file for a report": {as("boss", tenancy.RoleManager), "emp", false, http.StatusForbidden},
+		"an employee cannot file for a peer": {as("peer", tenancy.RoleEmployee), "emp", false, http.StatusForbidden},
+		"an inactive employee is refused":    {as("hr", tenancy.RoleHR), "gone", false, http.StatusUnprocessableEntity},
+		"an unknown employee is refused":     {as("hr", tenancy.RoleHR), "nobody", false, http.StatusUnprocessableEntity},
+		"approve needs another employee":     {as("hr", tenancy.RoleHR), "", true, http.StatusUnprocessableEntity},
+		"approve is not for your own":        {as("hr", tenancy.RoleHR), "hr", true, http.StatusUnprocessableEntity},
+	} {
+		in := req(annualID, "2026-12-01", "2026-12-01")
+		in.EmployeeID, in.Approve = tc.emp, tc.appr
+		if _, err := e.svc.CreateRequest(tc.ctx, in, nil); status(err) != tc.want {
+			t.Errorf("%s: status = %d (%v), want %d", name, status(err), err, tc.want)
+		}
+	}
+}
+
+// ---- pro-rating and carry-over of the yearly allocation ----
+
+func TestProRateQuota(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		join string
+		want float64
+	}{
+		{"2025-06-15", 12}, // joined earlier: full quota
+		{"2026-01-20", 12}, // January: 12 months
+		{"2026-07-01", 6},  // July: 6 months
+		{"2026-12-31", 1},  // December: 1 month
+		{"2027-01-01", 0},  // joins after the year
+		{"", 12},           // unknown join date: full quota
+	} {
+		var join civil.Date
+		if tc.join != "" {
+			join = d(tc.join)
+		}
+		if got := ProRateQuota(12, join, 2026); got != tc.want {
+			t.Errorf("join %q: %v, want %v", tc.join, got, tc.want)
+		}
+	}
+	// 10 days over 7 months = 5.83 -> rounded down to half a day.
+	if got := ProRateQuota(10, d("2026-06-01"), 2026); got != 5.5 {
+		t.Errorf("rounding: %v, want 5.5", got)
+	}
+}
+
+func TestCarryOverDays(t *testing.T) {
+	t.Parallel()
+	prev := Balance{Entitlement: 12, Used: 5, Pending: 1} // 6 remaining
+	for _, tc := range []struct{ max, want float64 }{{3, 3}, {6, 6}, {20, 6}} {
+		if got := CarryOverDays(prev, tc.max); got != tc.want {
+			t.Errorf("max %v: %v, want %v", tc.max, got, tc.want)
+		}
+	}
+	if got := CarryOverDays(Balance{Entitlement: 2, Used: 3}, 5); got != 0 {
+		t.Errorf("an overdrawn balance carries nothing, got %v", got)
+	}
+}
+
+func TestAllocateYearCarryOverAndProRate(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	hr := as("hr", tenancy.RoleHR)
+	emps := e.svc.employees.(fakeEmployees).m
+	for id, join := range map[string]string{"emp": "2025-01-10", "emp2": "2026-07-05", "boss": "2027-02-01", "peer": "2020-01-01", "hr": "2020-01-01"} {
+		b := emps[id]
+		b.JoinDate = d(join)
+		emps[id] = b
+	}
+	e.repo.balances["p1"] = Balance{ID: "p1", EmployeeID: "emp", LeaveTypeID: annualID, BalanceYear: 2025, Entitlement: 12, Used: 4} // 8 left
+	e.repo.balances["p2"] = Balance{ID: "p2", EmployeeID: "peer", LeaveTypeID: annualID, BalanceYear: 2025, Entitlement: 12, Used: 11}
+
+	if _, err := e.svc.AllocateYear(hr, AllocateYearInput{Year: 2026, CarryOver: true}); status(err) != http.StatusUnprocessableEntity {
+		t.Fatalf("carry-over without a cap = %v", err)
+	}
+	out, err := e.svc.AllocateYear(hr, AllocateYearInput{Year: 2026, LeaveTypeID: annualID, ProRate: true, CarryOver: true, CarryOverMax: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := e.balance(t, "emp", annualID, 2026); b.Entitlement != 17 { // 12 + min(8, 5)
+		t.Fatalf("emp = %+v", b)
+	}
+	if b := e.balance(t, "peer", annualID, 2026); b.Entitlement != 13 { // 12 + 1
+		t.Fatalf("peer = %+v", b)
+	}
+	if b := e.balance(t, "emp2", annualID, 2026); b.Entitlement != 6 { // joined July
+		t.Fatalf("emp2 = %+v", b)
+	}
+	if _, err := e.repo.GetBalance(context.Background(), "boss", annualID, 2026, false); !errors.Is(err, database.ErrNotFound) {
+		t.Fatal("someone who joins after the year gets no balance yet")
+	}
+	if out.CarriedDays != 6 || out.ProRatedRows != 1 {
+		t.Fatalf("output = %+v", out)
+	}
+}

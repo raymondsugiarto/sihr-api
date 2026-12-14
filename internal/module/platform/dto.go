@@ -20,10 +20,53 @@ type RefreshInput struct {
 	RefreshToken string `json:"refreshToken" validate:"required,max=200"`
 }
 
-// LoginOutput is a platform session.
+// LoginOutput is the result of a login step. A finished sign-in carries tokens and the user. While a
+// second factor is pending it carries only twoFactor ("verify": enter a code; "setup": enroll an
+// authenticator first) and the short-lived challengeToken the second-factor endpoints need.
 type LoginOutput struct {
-	authn.TokenOutput
-	User UserOutput `json:"user"`
+	*authn.TokenOutput
+	User               *UserOutput `json:"user,omitempty"`
+	TwoFactor          string      `json:"twoFactor,omitempty"`
+	ChallengeToken     string      `json:"challengeToken,omitempty"`
+	ChallengeExpiresAt *time.Time  `json:"challengeExpiresAt,omitempty"`
+}
+
+// Values of LoginOutput.TwoFactor.
+const (
+	TwoFactorVerify = "verify"
+	TwoFactorSetup  = "setup"
+)
+
+// SetupTwoFactorInput is POST /platform/auth/2fa/setup.
+type SetupTwoFactorInput struct {
+	ChallengeToken string `json:"challengeToken" validate:"required,max=500"`
+}
+
+// SetupTwoFactorOutput carries the authenticator enrollment data. otpauthUri is what a QR code
+// encodes; secret is for typing it in by hand. Both are shown only to the account owner mid-login.
+type SetupTwoFactorOutput struct {
+	Secret     string `json:"secret"`
+	OtpauthURI string `json:"otpauthUri"`
+}
+
+// EnableTwoFactorInput is POST /platform/auth/2fa/enable: the first code proves the enrollment works.
+type EnableTwoFactorInput struct {
+	ChallengeToken string `json:"challengeToken" validate:"required,max=500"`
+	Code           string `json:"code"           validate:"required,len=6,numeric"`
+}
+
+// EnableTwoFactorOutput is the finished session plus the one-time recovery codes, shown once.
+type EnableTwoFactorOutput struct {
+	LoginOutput
+	RecoveryCodes []string `json:"recoveryCodes"`
+}
+
+// VerifyTwoFactorInput is POST /platform/auth/2fa/verify: give a code or, if the phone is lost,
+// one recovery code.
+type VerifyTwoFactorInput struct {
+	ChallengeToken string `json:"challengeToken" validate:"required,max=500"`
+	Code           string `json:"code"           validate:"omitempty,len=6,numeric"`
+	RecoveryCode   string `json:"recoveryCode"   validate:"omitempty,max=32"`
 }
 
 // CreateUserInput is POST /platform/users.
@@ -54,13 +97,16 @@ type UserOutput struct {
 	Role        tenancy.Role `json:"role"`
 	Status      Status       `json:"status"`
 	LastLoginAt *time.Time   `json:"lastLoginAt"`
-	CreatedAt   time.Time    `json:"createdAt"`
-	UpdatedAt   time.Time    `json:"updatedAt"`
+	// TwoFactorEnabled is false until the account has enrolled an authenticator.
+	TwoFactorEnabled bool      `json:"twoFactorEnabled"`
+	CreatedAt        time.Time `json:"createdAt"`
+	UpdatedAt        time.Time `json:"updatedAt"`
 }
 
 func toUserOutput(u User) UserOutput {
 	return UserOutput{ID: u.ID, Email: u.Email, FullName: u.FullName, Role: u.Role, Status: u.Status,
-		LastLoginAt: u.LastLoginAt, CreatedAt: u.CreatedAt.UTC(), UpdatedAt: u.UpdatedAt.UTC()}
+		LastLoginAt: u.LastLoginAt, TwoFactorEnabled: u.TwoFactorEnabled(),
+		CreatedAt: u.CreatedAt.UTC(), UpdatedAt: u.UpdatedAt.UTC()}
 }
 
 // ListAuditInput is GET /platform/audit-logs.

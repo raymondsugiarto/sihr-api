@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/tenant"
 	"github.com/yourorg/hr-api/internal/notify"
 	"github.com/yourorg/hr-api/internal/pagination"
+	"github.com/yourorg/hr-api/internal/storage"
 	"github.com/yourorg/hr-api/internal/tenancy"
 )
 
@@ -66,6 +68,15 @@ type LeaveChecker interface {
 	OnLeave(ctx context.Context, employeeIDs []string, from, to civil.Date) (map[string]map[civil.Date]bool, error)
 }
 
+// CodeLocationConsentRequired is the error code of a clock event refused because the employee has
+// not accepted the location consent (only when tenant.requireLocationConsent is on).
+const CodeLocationConsentRequired apperror.Code = "LOCATION_CONSENT_REQUIRED"
+
+// ConsentChecker reports whether an employee accepted a consent kind (consent module).
+type ConsentChecker interface {
+	HasConsent(ctx context.Context, employeeID, kind string) (bool, error)
+}
+
 // AuditRecorder writes the tenant audit trail.
 type AuditRecorder interface {
 	Record(ctx context.Context, entityType, entityID, action string, changes any) error
@@ -73,18 +84,22 @@ type AuditRecorder interface {
 
 // Service holds the attendance rules.
 type Service struct {
-	repo          Repository
-	tx            Transactor
-	employees     Employees
-	locations     Locations
-	schedule      Schedule
-	settings      SettingsProvider
-	devices       Devices
-	leave         LeaveChecker
-	notifier      notify.Notifier
-	audit         AuditRecorder
-	offlineMaxAge time.Duration
-	now           func() time.Time
+	repo           Repository
+	tx             Transactor
+	employees      Employees
+	locations      Locations
+	schedule       Schedule
+	settings       SettingsProvider
+	devices        Devices
+	leave          LeaveChecker
+	notifier       notify.Notifier
+	audit          AuditRecorder
+	consents       ConsentChecker
+	requireConsent bool
+	offlineMaxAge  time.Duration
+	files          storage.Storage
+	maxPhotoBytes  int64
+	now            func() time.Time
 }
 
 // Deps groups the collaborators of the service.
@@ -100,13 +115,19 @@ type Deps struct {
 	Notifier      notify.Notifier
 	Audit         AuditRecorder
 	OfflineMaxAge time.Duration
+	// Consents and RequireLocationConsent enforce the location consent at clock time (off by default).
+	Consents               ConsentChecker
+	RequireLocationConsent bool
+	// Files and MaxPhotoBytes enable the optional proof photo (nil Files: photo upload is refused).
+	Files         storage.Storage
+	MaxPhotoBytes int64
 }
 
 // NewService builds the service.
 func NewService(d Deps) *Service {
 	return &Service{repo: d.Repo, tx: d.Tx, employees: d.Employees, locations: d.Locations, schedule: d.Schedule,
 		settings: d.Settings, devices: d.Devices, leave: d.Leave, notifier: d.Notifier, audit: d.Audit,
-		offlineMaxAge: d.OfflineMaxAge, now: time.Now}
+		consents: d.Consents, requireConsent: d.RequireLocationConsent, offlineMaxAge: d.OfflineMaxAge, files: d.Files, maxPhotoBytes: d.MaxPhotoBytes, now: time.Now}
 }
 
 // WithClock overrides the clock (tests).
@@ -135,6 +156,16 @@ func (s *Service) clock(ctx context.Context, eventType string, in ClockInput) (E
 	emp, err := s.employees.Brief(ctx, p.EmployeeID)
 	if err != nil || emp.Status != employee.StatusActive {
 		return EventOutput{}, apperror.Forbidden("only active employees can clock in or out")
+	}
+	if s.requireConsent && s.consents != nil {
+		ok, err := s.consents.HasConsent(ctx, emp.ID, "location")
+		if err != nil {
+			return EventOutput{}, err
+		}
+		if !ok {
+			return EventOutput{}, &apperror.Error{Code: CodeLocationConsentRequired, Status: http.StatusForbidden,
+				Message: "accept the location consent before clocking in or out"}
+		}
 	}
 	set, err := s.settings.Settings(ctx)
 	if err != nil {

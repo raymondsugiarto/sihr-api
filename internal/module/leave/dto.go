@@ -71,17 +71,26 @@ type AllocateBalanceInput struct {
 // AllocateYearInput is POST /leave-balances/allocate-year: grants the default annual quota of the
 // leave type(s) to every active employee that has no balance yet for the year. Existing balances
 // are never changed.
+//
+// proRate grants an employee who joined during that year only the whole months from the join month
+// (rounded down to a half day); someone who joins after the year gets nothing yet. carryOver adds
+// the unused days of the previous year, at most carryOverMax per employee and type.
 type AllocateYearInput struct {
-	Year         int    `json:"year"         validate:"required,min=2000,max=2100"`
-	LeaveTypeID  string `json:"leaveTypeId"  validate:"omitempty,uuid"`
-	DepartmentID string `json:"departmentId" validate:"omitempty,uuid"`
+	Year         int     `json:"year"         validate:"required,min=2000,max=2100"`
+	LeaveTypeID  string  `json:"leaveTypeId"  validate:"omitempty,uuid"`
+	DepartmentID string  `json:"departmentId" validate:"omitempty,uuid"`
+	ProRate      bool    `json:"proRate"`
+	CarryOver    bool    `json:"carryOver"`
+	CarryOverMax float64 `json:"carryOverMax" validate:"omitempty,min=0,max=365"`
 }
 
 // AllocateYearOutput reports what POST /leave-balances/allocate-year did.
 type AllocateYearOutput struct {
-	Year    int `json:"year"`
-	Created int `json:"created"`
-	Skipped int `json:"skipped"`
+	Year         int     `json:"year"`
+	Created      int     `json:"created"`
+	Skipped      int     `json:"skipped"`
+	CarriedDays  float64 `json:"carriedDays"`
+	ProRatedRows int     `json:"proRatedRows"`
 }
 
 // ListBalancesInput is GET /leave-balances (the balance report) and its CSV export.
@@ -124,7 +133,12 @@ type BalanceOutput struct {
 // optional "file" part (the attachment: PDF, JPEG or PNG). Dates are tenant-local yyyy-MM-dd.
 // startHalfDay takes only half of the first day, endHalfDay only half of the last day; a single-day
 // request is a half day with startHalfDay alone.
+//
+// employeeId (HR and tenant admin only) files the request for that employee instead of the caller;
+// approve then also approves it in the same call (never for the caller's own request).
 type CreateRequestInput struct {
+	EmployeeID   string `json:"employeeId"   form:"employeeId"   validate:"omitempty,uuid"`
+	Approve      bool   `json:"approve"      form:"approve"`
 	LeaveTypeID  string `json:"leaveTypeId"  form:"leaveTypeId"  validate:"required,uuid"`
 	StartDate    string `json:"startDate"    form:"startDate"    validate:"required,date"`
 	EndDate      string `json:"endDate"      form:"endDate"      validate:"required,date"`
