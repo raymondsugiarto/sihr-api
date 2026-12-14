@@ -23,7 +23,7 @@ Same flow as `receivable-api` / `receivable-ui`: **push to GitHub → Actions bu
 1. **Network** (on the Docker host): `docker network create platform` (skip if the receivable stacks already created it).
 2. **Postgres**: create a database and user (`hr` / `sihr`). Migrations are embedded in the binary and applied at startup (`DATABASE_MAIN_AUTOMIGRATE=true`). Do **not** load `db/seed/seed_dev.sql` in production: it has dev-only passwords.
 3. **Portainer stacks** (Stacks → Add stack → Web editor, paste the compose file, name it e.g. `sihr-api` and `sihr-ui`):
-   - `sihr-api`: add the variables from `stack.env.example` (DB host/user/password and two different JWT secrets, `openssl rand -base64 48`).
+   - `sihr-api`: add the variables from `stack.env.example` (DB host/user/password and two different JWT secrets and `AUTH_PLATFORM_TOTPKEY`, three different values from `openssl rand -base64 48`).
    - `sihr-ui`: no variables needed.
    - Note each stack's id and the endpoint id (URL: `.../#!/<endpoint>/docker/stacks/<name>?id=<id>`).
 4. **Storage dir** for uploads (employee documents/photos), writable by uid 1001:

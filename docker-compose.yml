@@ -30,6 +30,7 @@ services:
       # auth.yml - one secret per portal (>= 32 bytes, must differ). Never use the dev- defaults.
       - AUTH_MERCHANT_JWTSECRET=${AUTH_MERCHANT_JWTSECRET}
       - AUTH_PLATFORM_JWTSECRET=${AUTH_PLATFORM_JWTSECRET}
+      - AUTH_PLATFORM_TOTPKEY=${AUTH_PLATFORM_TOTPKEY}
       - AUTH_MERCHANTAPPURL=${AUTH_MERCHANTAPPURL:-https://sihr.b8space.com/merchant/}
       # notification.yml - must stay off in production (it would log one-time tokens).
       - NOTIFICATION_LOGLINKS=false
