@@ -1,6 +1,6 @@
 -- =====================================================================================
 -- DEV-ONLY demo data for the HR SaaS API. Never run against staging/production.
--- Run once on a freshly migrated, empty database (all 48 migrations applied):
+-- Run once on a freshly migrated, empty database (all 55 migrations applied):
 --   psql -U postgres -d hr -f db/seed/seed_dev.sql
 --
 -- Demo logins (passwords are bcrypt-hashed below):
@@ -378,5 +378,49 @@ INSERT INTO statutory_ter_rate (id, tenant_id, category, effective_from, sort_or
 ('7e000000-0000-4000-8000-000000000010', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 0, 0, 6600000, 0, true, now(), now()),
 ('7e000000-0000-4000-8000-000000000011', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 1, 6600001, 15000000, 1.5, true, now(), now()),
 ('7e000000-0000-4000-8000-000000000012', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 2, 15000001, NULL, 4, true, now(), now());
+
+-- ---------- Billing (SaaS invoices; FAKE amounts and bank details) ----------
+-- Price book: STARTER 500.000/month (10 employees included, 25.000 per extra), BUSINESS 2.000.000/month
+-- (25 included, 15.000 per extra). ACME is on BUSINESS, billed monthly with 11% VAT on: INV-2026-000001 (November)
+-- is paid, INV-2026-000002 (December) is issued and due on 2026-12-15, so it turns overdue tomorrow in the seed week.
+-- GLOBEX has no subscription (still on trial), so generate-all skips it.
+INSERT INTO billing_setting (id, seller_name, seller_address, seller_tax_id, bank_name, bank_account_number, bank_account_holder,
+                             payment_instructions, tax_enabled, tax_percent, due_days, invoice_prefix, created_at, updated_at) VALUES
+('b1000000-0000-4000-8000-000000000001', 'PT siHR Teknologi Indonesia', 'Gedung Demo Lt. 5, Jl. Contoh No. 1, Jakarta Selatan', '00.000.000.0-000.000',
+ 'Bank Demo', '000-000-0000', 'PT siHR Teknologi Indonesia', 'Transfer the total to the account above and quote the invoice number as the reference.',
+ true, 11, 14, 'INV', now(), now());
+
+INSERT INTO plan_price (id, plan_id, currency, monthly_price, annual_price, per_employee_price, included_employees, effective_from, note, created_by, created_at, updated_at) VALUES
+('b2000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000101', 'IDR',  500000,  5000000, 25000, 10, '2026-01-01', 'Seed: 2026 list price', '00000000-0000-4000-8000-000000000002', now(), now()),
+('b2000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000102', 'IDR', 2000000, 20000000, 15000, 25, '2026-01-01', 'Seed: 2026 list price', '00000000-0000-4000-8000-000000000002', now(), now()),
+('b2000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000102', 'IDR', 2200000, 22000000, 15000, 25, '2027-01-01', 'Seed: 2027 price (future version)', '00000000-0000-4000-8000-000000000002', now(), now());
+
+INSERT INTO tenant_subscription (id, tenant_id, plan_id, billing_cycle, start_date, next_invoice_date, status, custom_monthly_price,
+                                 discount_percent, discount_reason, trial_ends_at, created_at, updated_at) VALUES
+('b3000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000102', 'monthly',
+ '2026-11-01', '2027-01-01', 'active', NULL, 0, NULL, NULL, now(), now());
+
+INSERT INTO invoice (id, number, tenant_id, subscription_id, source, status, period_start, period_end, issue_date, due_date, currency,
+                     subtotal, tax_percent, tax_amount, total, amount_paid, paid_at, notes, company_name, company_code, company_address,
+                     issued_at, issued_by, created_by, created_at, updated_at) VALUES
+('b4000000-0000-4000-8000-000000000001', 'INV-2026-000001', '10000000-0000-4000-8000-000000000001', 'b3000000-0000-4000-8000-000000000001', 'generated', 'paid',
+ '2026-11-01', '2026-11-30', '2026-11-01', '2026-11-15', 'IDR', 2000000, 11, 220000, 2220000, 2220000, '2026-11-10 10:00+07', 'Seed: paid invoice',
+ 'PT Acme Indonesia Tbk', 'ACME', 'Jl. Jend. Sudirman Kav. 52, Jakarta Pusat', '2026-11-01 09:00+07', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000002',
+ '2026-11-01 08:30+07', '2026-11-10 10:00+07'),
+('b4000000-0000-4000-8000-000000000002', 'INV-2026-000002', '10000000-0000-4000-8000-000000000001', 'b3000000-0000-4000-8000-000000000001', 'generated', 'issued',
+ '2026-12-01', '2026-12-31', '2026-12-01', '2026-12-15', 'IDR', 2000000, 11, 220000, 2220000, 0, NULL, 'Seed: issued, unpaid invoice',
+ 'PT Acme Indonesia Tbk', 'ACME', 'Jl. Jend. Sudirman Kav. 52, Jakarta Pusat', '2026-12-01 09:00+07', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000002',
+ '2026-12-01 08:30+07', '2026-12-01 09:00+07');
+
+INSERT INTO invoice_line (id, invoice_id, tenant_id, position, kind, description, quantity, unit_price, amount, created_at, updated_at) VALUES
+('b5000000-0000-4000-8000-000000000001', 'b4000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Business plan - monthly (2026-11-01 to 2026-11-30)', 1, 2000000, 2000000, now(), now()),
+('b5000000-0000-4000-8000-000000000002', 'b4000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Business plan - monthly (2026-12-01 to 2026-12-31)', 1, 2000000, 2000000, now(), now());
+
+INSERT INTO invoice_payment (id, invoice_id, tenant_id, amount, paid_at, method, reference, note, recorded_by, created_at, updated_at) VALUES
+('b6000000-0000-4000-8000-000000000001', 'b4000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 2220000, '2026-11-10 10:00+07', 'bank_transfer',
+ 'TRX-DEMO-0001', 'Seed: confirmed transfer', '00000000-0000-4000-8000-000000000002', now(), now());
+
+INSERT INTO invoice_counter (id, year, last_number, created_at, updated_at) VALUES
+('b7000000-0000-4000-8000-000000000001', 2026, 2, now(), now());
 
 COMMIT;

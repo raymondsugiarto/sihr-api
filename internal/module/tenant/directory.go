@@ -125,3 +125,55 @@ func CheckCapacity(maxEmployees int, current int64, additional int) error {
 }
 
 func toRef(t Tenant) Ref { return Ref{ID: t.ID, Code: t.Code, Name: t.Name, Status: t.Status} }
+
+// BillingInfo is the tenant data the billing module needs: identity for the invoice snapshot, the
+// lifecycle status and the plan cap. It holds no employee data.
+type BillingInfo struct {
+	ID           string
+	Code         string
+	Name         string
+	LegalName    string
+	Address      string
+	Status       Status
+	PlanID       *string
+	MaxEmployees int
+	TrialEndsAt  *time.Time
+}
+
+// PlanInfo is the plan data the billing module needs.
+type PlanInfo struct {
+	ID           string
+	Code         string
+	Name         string
+	MaxEmployees int
+	Features     string // JSON array of feature flags
+}
+
+// Billing returns the billing view of tenant id (database.ErrNotFound when unknown).
+func (d *Directory) Billing(ctx context.Context, id string) (BillingInfo, error) {
+	t, err := d.repo.GetTenant(ctx, id)
+	if err != nil {
+		return BillingInfo{}, err
+	}
+	return BillingInfo{ID: t.ID, Code: t.Code, Name: t.Name, LegalName: t.LegalName, Address: t.Address, Status: t.Status,
+		PlanID: t.PlanID, MaxEmployees: t.MaxEmployees, TrialEndsAt: t.TrialEndsAt}, nil
+}
+
+// EmployeeCount returns how many live, non-terminated employees tenant id has. It is a count only:
+// no employee data crosses this boundary.
+func (d *Directory) EmployeeCount(ctx context.Context, id string) (int64, error) {
+	counts, err := d.repo.CountEmployees(ctx, []string{id})
+	if err != nil {
+		return 0, err
+	}
+	return counts[id], nil
+}
+
+// PlanByID returns the plan (database.ErrNotFound when unknown).
+func (d *Directory) PlanByID(ctx context.Context, id string) (PlanInfo, error) {
+	p, err := d.repo.GetPlan(ctx, id)
+	if err != nil {
+		return PlanInfo{}, err
+	}
+	return PlanInfo{ID: p.ID, Code: p.Code, Name: p.Name, MaxEmployees: p.MaxEmployees, Features: p.Features}, nil
+}

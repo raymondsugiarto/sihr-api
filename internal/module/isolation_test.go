@@ -16,6 +16,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/attendance"
 	"github.com/yourorg/hr-api/internal/module/audit"
 	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/billing"
 	"github.com/yourorg/hr-api/internal/module/consent"
 	"github.com/yourorg/hr-api/internal/module/employee"
 	"github.com/yourorg/hr-api/internal/module/leave"
@@ -52,6 +53,7 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 	rpt := report.NewGormRepository(db)
 	pay := payroll.NewGormRepository(db)
 	stat := payroll.NewGormStatutoryRepository(db)
+	bil := billing.NewGormRepository(db)
 	d := civil.MustDate("2026-11-30")
 	now := time.Now()
 	return []call{
@@ -340,6 +342,20 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 			return stat.UpdateTaxProfile(ctx, payroll.EmployeeTaxProfile{ID: "t", TenantID: "tenant-B", EmployeeID: "e"})
 		}},
 		{"payroll.YearToDate", func(ctx context.Context) error { _, err := stat.YearToDate(ctx, "2026", "2026-12"); return err }},
+		// Billing: only the Merchant Portal reads are tenant-scoped (the platform methods are
+		// deliberately cross-tenant and are guarded by platform tokens and roles).
+		{"billing.MyInvoice", func(ctx context.Context) error { _, err := bil.MyInvoice(ctx, "i"); return err }},
+		{"billing.ListMyInvoices", func(ctx context.Context) error {
+			_, _, err := bil.ListMyInvoices(ctx, billing.MyInvoiceFilter{Status: "overdue", Today: d, Limit: 10})
+			return err
+		}},
+		{"billing.ListMyInvoices(all)", func(ctx context.Context) error {
+			_, _, err := bil.ListMyInvoices(ctx, billing.MyInvoiceFilter{Limit: 10})
+			return err
+		}},
+		{"billing.MyLines", func(ctx context.Context) error { _, err := bil.MyLines(ctx, "i"); return err }},
+		{"billing.MyPayments", func(ctx context.Context) error { _, err := bil.MyPayments(ctx, "i"); return err }},
+		{"billing.MySubscription", func(ctx context.Context) error { _, err := bil.MySubscription(ctx); return err }},
 		{"organization.locations.ByIDs", func(ctx context.Context) error { _, err := locs.ByIDs(ctx, []string{"w"}); return err }},
 	}, rec
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/attendance"
 	"github.com/yourorg/hr-api/internal/module/audit"
 	"github.com/yourorg/hr-api/internal/module/auth"
+	"github.com/yourorg/hr-api/internal/module/billing"
 	"github.com/yourorg/hr-api/internal/module/consent"
 	"github.com/yourorg/hr-api/internal/module/employee"
 	"github.com/yourorg/hr-api/internal/module/leave"
@@ -150,6 +151,12 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 		Company: tenantSvc, Org: empSvc, Notifier: notifier, Log: log,
 	})
 
+	// Billing reads only a tenant's identity, plan and employee COUNT (tenant.Directory), writes the
+	// platform audit trail in the same transaction as every change, and notifies tenant admins.
+	billingSvc := billing.NewService(billing.Deps{
+		Repo: billing.NewGormRepository(db), Tx: tx, Tenants: tenants, Platform: platformSvc, Audit: auditSvc, Notifier: notifier, Log: log,
+	})
+
 	return &Modules{
 		Platform: platformSvc,
 		Handlers: []app.Module{
@@ -168,6 +175,7 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 			payroll.NewHandler(payrollSvc, merchantAuth),
 			notification.NewHandler(notification.NewService(notification.NewGormRepository(db)), merchantAuth),
 			consent.NewHandler(consentSvc, merchantAuth),
+			billing.NewHandler(billingSvc, merchantAuth, platformAuth),
 		},
 	}, nil
 }

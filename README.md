@@ -90,7 +90,7 @@ The two JWT secrets must differ and be ≥ 32 bytes; the `dev-` template values 
 
 ### Migrations
 
-`db/migrations/postgres/000001…000048_<verb>_<table>` — one table per pair, singular snake_case
+`db/migrations/postgres/000001…000055_<verb>_<table>` — one table per pair, singular snake_case
 names, `id VARCHAR(36) PRIMARY KEY` (UUIDs minted in Go), no FK / UNIQUE / NOT NULL / CHECK /
 DEFAULT / index / trigger, `TIMESTAMPTZ` bookkeeping and `deleted_at` soft delete. Every rule those
 constraints would enforce lives in the services (validated, unit-tested).
@@ -775,6 +775,77 @@ balancer.
 rotate and a reused one revokes every session of that account. There is no absolute session cap beyond the
 refresh lifetime of each token.
 
+### 3.8 Billing and invoices
+
+SaaS billing for the platform (`internal/module/billing`). A price book per plan, one subscription per tenant,
+invoices with manual payment confirmation, PDF, CSV/XLSX export and a read-only view for the tenant admin.
+Money is whole rupiah (`int64`, currency `IDR`); percentages have two decimals and are applied in basis points
+with round-half-away-from-zero.
+
+**SaaS Admin Portal** - base `/api/v1/platform/billing`, platform token, `super_admin` and `finance` only
+(`support` gets 403 everywhere; payment reversal is `super_admin` only). Every write is audited
+(`platform_audit_log`, `detail = {before, after}`) **inside the write's transaction, so an audit failure rolls
+the change back** (fail closed).
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET`/`PUT /settings` | seller block (`sellerName`, `sellerAddress`, `sellerTaxId`, `bankName`, `bankAccountNumber`, `bankAccountHolder`, `paymentInstructions`), `taxEnabled` (default false), `taxPercent` (default 11), `dueDays` (default 14), `invoicePrefix` (default `INV`). Defaults apply until the first save. |
+| `GET /summary` | `counts` (draft, issued, paid, void, overdue), `totals` per status, `outstanding`, `overdue`, `paidThisMonth` |
+| `GET`/`POST /plan-prices`, `GET`/`PUT`/`DELETE /plan-prices/:id` | effective-dated price versions (`planId`, `monthlyPrice`, `annualPrice`, `perEmployeePrice`, `includedEmployees`, `effectiveFrom`, `note`). A version in force is immutable (add a new one); only future versions can be edited or soft-deleted. The price of a date is the version with the greatest `effectiveFrom` not after it. |
+| `GET /subscriptions`, `GET`/`PUT /tenants/:tenantId/subscription` | `planId`, `billingCycle` monthly\|annual, `startDate`, `nextInvoiceDate`, `status` trial\|active\|past_due\|cancelled, `customMonthlyPrice` (annual = 12x), `discountPercent` + `discountReason` (reason required), `trialEndsAt` |
+| `POST /subscriptions/mark-past-due?dryRun=` | marks active subscriptions of tenants with an overdue invoice `past_due`; nothing else |
+| `GET`/`POST /invoices`, `GET`/`PUT /invoices/:id` | list (`tenantId`, `status` incl. `overdue`, `from`/`to` on period start, `search` number/company), manual draft, detail, edit draft |
+| `POST /invoices/generate?dryRun=` | draft from subscription + usage; `{tenantId, periodStart, periodEnd?}` |
+| `POST /invoices/generate-all?dryRun=` | drafts for every active/past_due subscription whose `nextInvoiceDate <= today`; `{periodStart?}`; never issues |
+| `POST /invoices/:id/issue` | number, lock, notify; optional `{issueDate, dueDate}` |
+| `POST /invoices/:id/void` `{reason}` | draft or issued without payments |
+| `POST /invoices/:id/payments` | `{amount, paidAt, method: bank_transfer\|cash\|other, reference, note}` (201) |
+| `POST /payments/:paymentId/reverse` `{reason}` | `super_admin` only |
+| `GET /invoices/:id/pdf`, `GET /invoices/export?format=csv\|xlsx` | PDF (A4); export with the list filters (formula-safe cells, at most 50000 rows, audited) |
+
+**Merchant Portal** - base `/api/v1/billing`, tenant token, `tenant_admin` only; the tenant always comes from the
+token. `GET /plan` (plan, features, cycle, price, discount, included employees, plan cap, next invoice date,
+status, trial end), `GET /usage` (`employeeCount` against `includedEmployees` and `maxEmployees`, estimated
+overage), `GET /invoices` (issued, paid and void only), `GET /invoices/:id`, `GET /invoices/:id/pdf`. Drafts and
+other tenants' invoices are 404 (never 403). Reading an invoice detail or PDF writes a tenant audit entry
+(`entityType=invoice`, `action=tenant_read`) and fails closed.
+
+**Generation math (whole periods, no proration).** Price version in force on `periodStart`. Line 1: plan price
+of the cycle (`monthlyPrice`, `annualPrice`, or `customMonthlyPrice` x 1 / x 12). Line 2 (if any): negative
+discount line, `discountPercent` of line 1. Line 3 (if any): `max(0, employees - includedEmployees)` x
+`perEmployeePrice`, per invoice period. `employees` is the tenant's live, non-terminated employee COUNT at
+generation time (billing never reads employee records; it cannot reconstruct a past period end). Tax =
+`taxPercent` of the subtotal when `taxEnabled`, else 0; the percent is stored on the invoice. Generating
+moves the subscription's `nextInvoiceDate` to the day after the period; voiding the invoice moves it back. A
+generated, non-void invoice for the same tenant and exact period blocks a second one (409).
+
+**Status machine.** `draft -> issued -> paid`; `draft -> void`; `issued -> void` (only without payments);
+`paid -> issued` only by reversing a payment. `void` is final. `overdue` is not stored: it is `issued`, balance
+> 0 and `dueDate < today` (Asia/Jakarta), returned as `overdue: true`. Drafts are editable; issued, paid and void
+invoices are locked. Partial payments are allowed; a payment above the balance is refused; the invoice becomes
+`paid` when the confirmed (non-reversed) payments reach the total. Payments are immutable rows; a reversal marks
+the row (`reversed`, reason, who, when). A payment or void that leaves a tenant with no overdue invoice returns a
+`past_due` subscription to `active`.
+
+**Numbering.** `PREFIX-YYYY-NNNNNN` (e.g. `INV-2026-000123`), sequential per calendar year of the issue date,
+assigned only at issue. There are no DB constraints, so `invoice_counter` (one row per year) is read and advanced
+inside the issuing transaction while holding `pg_advisory_xact_lock(<billing key> | year)`: concurrent issuers of the
+same year queue on the lock, the counter row is created on first use, and a rolled-back issue (for example an
+audit failure) rolls the counter back, so there are no gaps or duplicates. The invoice row is also locked
+(`SELECT ... FOR UPDATE`) so one draft cannot be issued twice, and a final duplicate-number check guards the
+write. A void invoice keeps its number.
+
+**Notification.** Issuing sends `billing.invoice_issued` to the tenant's `tenant_admin` users through the
+dispatcher (in-app, push, `Data.id` = invoice id). The text carries the invoice number only, no amounts. The
+notification is sent after the commit and a failure is only logged: it never fails the issue.
+
+**Limits.** No online payment (a platform admin confirms bank transfers by hand). No automatic suspension: an
+overdue invoice only offers `past_due` on the subscription; suspending a tenant stays a manual action in tenant
+management, and a subscription change does not change the tenant's plan or employee cap there. No dunning or
+reminder emails, no credit notes, no proration, no multi-currency, no payment gateway webhooks, no
+recurring-schedule worker (an admin runs `generate-all` and issues the drafts). Seed data:
+`db/seed/seed_dev.sql` (ACME on BUSINESS, one paid and one issued fake invoice).
+
 ## Not built (stubs / skipped)
 
 - A dedicated dashboard endpoint: the merchant dashboard composes the existing list endpoints (employees,
@@ -783,7 +854,7 @@ refresh lifetime of each token.
 
 - Shift swap (FR-4.7) — post-MVP, skipped as instructed.
 - Excel *import* (exports are CSV or `?format=xlsx`); mobile upload of the attendance proof photo (the endpoint exists).
-- SaaS Admin: impersonation, announcements, invoices/billing, platform dashboard. 2FA enrollment shows the key
+- SaaS Admin: impersonation, announcements, a full platform dashboard (billing has `GET /platform/billing/summary`). 2FA enrollment shows the key
   and an `otpauth://` link but no QR code image; the IP allowlist is deploy-time config, not editable in the
   portal; denied-network attempts are not audit-logged.
 - APNs direct push (iOS receives pushes through FCM), email templates / localisation, notification preferences and quiet hours, email for users without an account, retention / pruning of old notifications and consent withdrawal, a real SMTP/FCM integration test (both providers are only tested against local fakes), S3 storage driver, Redis-backed rate limiter.
