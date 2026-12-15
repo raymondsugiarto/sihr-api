@@ -22,6 +22,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/notification"
 	"github.com/yourorg/hr-api/internal/module/organization"
 	"github.com/yourorg/hr-api/internal/module/overtime"
+	"github.com/yourorg/hr-api/internal/module/payroll"
 	"github.com/yourorg/hr-api/internal/module/report"
 	"github.com/yourorg/hr-api/internal/module/roster"
 	"github.com/yourorg/hr-api/internal/module/tenant"
@@ -49,6 +50,8 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 	ten := tenant.NewGormRepository(db)
 	depts, _, locs := organization.NewGormRepositories(db)
 	rpt := report.NewGormRepository(db)
+	pay := payroll.NewGormRepository(db)
+	stat := payroll.NewGormStatutoryRepository(db)
 	d := civil.MustDate("2026-11-30")
 	now := time.Now()
 	return []call{
@@ -227,6 +230,116 @@ func calls(t *testing.T) ([]call, *dbtest.Recorder) {
 			_, err := rpt.OvertimeTop(ctx, report.OvertimeFilter{From: d, To: d}, 20)
 			return err
 		}},
+		{"payroll.LockTenant", func(ctx context.Context) error { return pay.LockTenant(ctx) }},
+		{"payroll.LockEmployee", func(ctx context.Context) error { return pay.LockEmployee(ctx, "e") }},
+		{"payroll.CreateComponent", func(ctx context.Context) error {
+			return pay.CreateComponent(ctx, payroll.PayComponent{ID: "c", TenantID: "tenant-B"})
+		}},
+		{"payroll.UpdateComponent", func(ctx context.Context) error {
+			return pay.UpdateComponent(ctx, payroll.PayComponent{ID: "c", TenantID: "tenant-B"})
+		}},
+		{"payroll.GetComponent", func(ctx context.Context) error { _, err := pay.GetComponent(ctx, "c"); return err }},
+		{"payroll.ListComponents", func(ctx context.Context) error {
+			_, _, err := pay.ListComponents(ctx, payroll.ComponentFilter{Search: "a", Kind: "earning", Limit: 10})
+			return err
+		}},
+		{"payroll.ComponentsByIDs", func(ctx context.Context) error { _, err := pay.ComponentsByIDs(ctx, []string{"c"}); return err }},
+		{"payroll.ComponentCodeTaken", func(ctx context.Context) error { _, err := pay.ComponentCodeTaken(ctx, "A", "x"); return err }},
+		{"payroll.ComponentInUse", func(ctx context.Context) error { _, err := pay.ComponentInUse(ctx, "c"); return err }},
+		{"payroll.DeleteComponent", func(ctx context.Context) error { return pay.DeleteComponent(ctx, "c", now) }},
+		{"payroll.CreateSalary", func(ctx context.Context) error {
+			return pay.CreateSalary(ctx, payroll.EmployeeSalary{ID: "s", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.UpdateSalary", func(ctx context.Context) error {
+			return pay.UpdateSalary(ctx, payroll.EmployeeSalary{ID: "s", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.SalaryHistory", func(ctx context.Context) error { _, err := pay.SalaryHistory(ctx, "e"); return err }},
+		{"payroll.SalariesUpTo", func(ctx context.Context) error { _, err := pay.SalariesUpTo(ctx, d); return err }},
+		{"payroll.CreateItem", func(ctx context.Context) error {
+			return pay.CreateItem(ctx, payroll.EmployeePayItem{ID: "i", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.UpdateItem", func(ctx context.Context) error {
+			return pay.UpdateItem(ctx, payroll.EmployeePayItem{ID: "i", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.GetItem", func(ctx context.Context) error { _, err := pay.GetItem(ctx, "e", "i"); return err }},
+		{"payroll.ListItems", func(ctx context.Context) error { _, err := pay.ListItems(ctx, "e"); return err }},
+		{"payroll.ItemsOverlapping", func(ctx context.Context) error { _, err := pay.ItemsOverlapping(ctx, d, d); return err }},
+		{"payroll.DeleteItem", func(ctx context.Context) error { return pay.DeleteItem(ctx, "i", now) }},
+		{"payroll.GetSetting", func(ctx context.Context) error { _, err := pay.GetSetting(ctx); return err }},
+		{"payroll.CreateSetting", func(ctx context.Context) error {
+			return pay.CreateSetting(ctx, payroll.Setting{ID: "s", TenantID: "tenant-B"})
+		}},
+		{"payroll.UpdateSetting", func(ctx context.Context) error {
+			return pay.UpdateSetting(ctx, payroll.Setting{ID: "s", TenantID: "tenant-B"})
+		}},
+		{"payroll.CreateRun", func(ctx context.Context) error { return pay.CreateRun(ctx, payroll.Run{ID: "r", TenantID: "tenant-B"}) }},
+		{"payroll.UpdateRun", func(ctx context.Context) error { return pay.UpdateRun(ctx, payroll.Run{ID: "r", TenantID: "tenant-B"}) }},
+		{"payroll.GetRun", func(ctx context.Context) error { _, err := pay.GetRun(ctx, "r"); return err }},
+		{"payroll.ListRuns", func(ctx context.Context) error {
+			_, _, err := pay.ListRuns(ctx, payroll.RunFilter{Status: "draft", Year: 2026, Limit: 10})
+			return err
+		}},
+		{"payroll.RunByPeriod", func(ctx context.Context) error { _, err := pay.RunByPeriod(ctx, "2026-11"); return err }},
+		{"payroll.ReplacePayslips", func(ctx context.Context) error {
+			return pay.ReplacePayslips(ctx, "r", []payroll.Payslip{{ID: "p", TenantID: "tenant-B"}}, []payroll.PayslipLine{{ID: "l", TenantID: "tenant-B"}}, now)
+		}},
+		{"payroll.ListPayslips", func(ctx context.Context) error {
+			_, _, err := pay.ListPayslips(ctx, payroll.PayslipFilter{RunID: "r", Search: "a", Limit: 10})
+			return err
+		}},
+		{"payroll.GetPayslip", func(ctx context.Context) error { _, err := pay.GetPayslip(ctx, "r", "p"); return err }},
+		{"payroll.PayslipLines", func(ctx context.Context) error { _, err := pay.PayslipLines(ctx, "p"); return err }},
+		{"payroll.RunLines", func(ctx context.Context) error { _, err := pay.RunLines(ctx, "r"); return err }},
+		{"payroll.EmployeePayslips", func(ctx context.Context) error {
+			_, _, err := pay.EmployeePayslips(ctx, "e", 2026, 0, 10)
+			return err
+		}},
+		{"payroll.EmployeePayslip", func(ctx context.Context) error { _, err := pay.EmployeePayslip(ctx, "e", "p"); return err }},
+		{"payroll.RunsByIDs", func(ctx context.Context) error { _, err := pay.RunsByIDs(ctx, []string{"r"}); return err }},
+		{"payroll.GetBankAccount", func(ctx context.Context) error { _, err := pay.GetBankAccount(ctx, "e"); return err }},
+		{"payroll.BankAccounts", func(ctx context.Context) error { _, err := pay.BankAccounts(ctx, []string{"e"}); return err }},
+		{"payroll.ReplaceBankAccount", func(ctx context.Context) error {
+			return pay.ReplaceBankAccount(ctx, payroll.EmployeeBankAccount{ID: "b", TenantID: "tenant-B", EmployeeID: "e"}, now)
+		}},
+		{"payroll.GetStatSetting", func(ctx context.Context) error { _, err := stat.GetStatSetting(ctx); return err }},
+		{"payroll.CreateStatSetting", func(ctx context.Context) error {
+			return stat.CreateStatSetting(ctx, payroll.StatutorySetting{ID: "s", TenantID: "tenant-B"})
+		}},
+		{"payroll.UpdateStatSetting", func(ctx context.Context) error {
+			return stat.UpdateStatSetting(ctx, payroll.StatutorySetting{ID: "s", TenantID: "tenant-B"})
+		}},
+		{"payroll.ListRates", func(ctx context.Context) error { _, err := stat.ListRates(ctx); return err }},
+		{"payroll.CreateRate", func(ctx context.Context) error {
+			return stat.CreateRate(ctx, payroll.StatutoryRate{ID: "r", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.UpdateRate", func(ctx context.Context) error {
+			return stat.UpdateRate(ctx, payroll.StatutoryRate{ID: "r", TenantID: "tenant-B", EffectiveFrom: d})
+		}},
+		{"payroll.ListBrackets", func(ctx context.Context) error { _, err := stat.ListBrackets(ctx); return err }},
+		{"payroll.ReplaceBrackets", func(ctx context.Context) error {
+			return stat.ReplaceBrackets(ctx, d, []payroll.StatutoryBracket{{ID: "b", TenantID: "tenant-B", EffectiveFrom: d}}, now)
+		}},
+		{"payroll.ListPTKP", func(ctx context.Context) error { _, err := stat.ListPTKP(ctx); return err }},
+		{"payroll.ReplacePTKP", func(ctx context.Context) error {
+			return stat.ReplacePTKP(ctx, d, []payroll.StatutoryPTKP{{ID: "p", TenantID: "tenant-B", EffectiveFrom: d}}, now)
+		}},
+		{"payroll.ListTER", func(ctx context.Context) error { _, err := stat.ListTER(ctx); return err }},
+		{"payroll.ReplaceTER", func(ctx context.Context) error {
+			return stat.ReplaceTER(ctx, "A", d, []payroll.StatutoryTERRate{{ID: "t", TenantID: "tenant-B", EffectiveFrom: d}}, now)
+		}},
+		{"payroll.ConfirmRules", func(ctx context.Context) error { return stat.ConfirmRules(ctx, "u", now) }},
+		{"payroll.CreateConfirmation", func(ctx context.Context) error {
+			return stat.CreateConfirmation(ctx, payroll.StatutoryConfirmation{ID: "c", TenantID: "tenant-B"})
+		}},
+		{"payroll.GetTaxProfile", func(ctx context.Context) error { _, err := stat.GetTaxProfile(ctx, "e"); return err }},
+		{"payroll.TaxProfiles", func(ctx context.Context) error { _, err := stat.TaxProfiles(ctx); return err }},
+		{"payroll.CreateTaxProfile", func(ctx context.Context) error {
+			return stat.CreateTaxProfile(ctx, payroll.EmployeeTaxProfile{ID: "t", TenantID: "tenant-B", EmployeeID: "e"})
+		}},
+		{"payroll.UpdateTaxProfile", func(ctx context.Context) error {
+			return stat.UpdateTaxProfile(ctx, payroll.EmployeeTaxProfile{ID: "t", TenantID: "tenant-B", EmployeeID: "e"})
+		}},
+		{"payroll.YearToDate", func(ctx context.Context) error { _, err := stat.YearToDate(ctx, "2026", "2026-12"); return err }},
 		{"organization.locations.ByIDs", func(ctx context.Context) error { _, err := locs.ByIDs(ctx, []string{"w"}); return err }},
 	}, rec
 }

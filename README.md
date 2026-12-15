@@ -45,6 +45,7 @@ internal/
     consent/                  privacy consent records (location) and the clock-in consent gate
     approval/                 unified approval inbox + pending counts (read-only)
     report/                   read-only dashboard, attendance/leave summaries, headcount, CSV/XLSX exports
+    payroll/                  pay setup (components, salary history, pay items, settings) and pay runs with payslip snapshots
     isolation_test.go         cross-module tenant isolation tests against the real repositories
 ```
 
@@ -89,7 +90,7 @@ The two JWT secrets must differ and be ≥ 32 bytes; the `dev-` template values 
 
 ### Migrations
 
-`db/migrations/postgres/000001…000031_<verb>_<table>` — one table per pair, singular snake_case
+`db/migrations/postgres/000001…000048_<verb>_<table>` — one table per pair, singular snake_case
 names, `id VARCHAR(36) PRIMARY KEY` (UUIDs minted in Go), no FK / UNIQUE / NOT NULL / CHECK /
 DEFAULT / index / trigger, `TIMESTAMPTZ` bookkeeping and `deleted_at` soft delete. Every rule those
 constraints would enforce lives in the services (validated, unit-tested).
@@ -229,6 +230,212 @@ A request carries `employeeNumber`, `employeeName`, `source`, `workDate`, `start
 `crossesMidnight`, `minutes` (computed), `paidMinutes` (rounded), `verifiedMinutes` (claims), `status`,
 `reviewNote`, and the caller's `canDecide` / `canCancel` flags. Summary rows: `requestCount`,
 `computedMinutes`, `paidMinutes` (the payroll input), `paidHours`.
+
+### Payroll (PRD stages 1-4: pay setup, pay run, payslip delivery and bank file, statutory deductions)
+
+Everything under `/api/v1/payroll` is for **tenant_admin and hr only** (managers and employees get 403; the
+service checks the role again). Amounts are whole rupiah (`int64`), dates `yyyy-MM-dd`, periods `yyyy-MM`.
+Every read or change of a salary, pay item, payslip, run state or export is written to the audit trail
+(entity types `employee_salary`, `employee_pay_item`, `pay_component`, `payroll_setting`, `payroll_run`,
+`payslip`, `employee_bank_account`, and for stage 4 `statutory_setting`, `statutory_rate`, `statutory_bracket`, `statutory_ptkp`,
+`statutory_ter_rate`, `statutory_confirmation`, `employee_tax_profile`); a failed audit write refuses the request (changes roll back). Salary data is in its own tables
+and never appears in the employee list, detail or export.
+
+| Endpoint | Body / query | Who |
+|---|---|---|
+| `GET` / `PUT /payroll/settings` | `{payDay 1-31, workingDayBasis roster\|fixed, fixedWorkingDays, overtimeDivisor, overtimeFirstHourPercent, overtimeNextHourPercent, deductUnpaidLeave, deductAbsent}` (+ `isDefault` on read) | admin, hr |
+| `GET /payroll/components` | `?page&pageSize&search&kind&active` | admin, hr |
+| `POST /payroll/components` (201), `PUT /payroll/components/{id}`, `GET`, `DELETE` (204, soft) | `{code, name, kind earning\|deduction, calc fixed\|percent_of_base, defaultAmount, defaultPercent, taxable, active}` | admin, hr |
+| `GET /payroll/employees/{employeeId}/salary` | `?asOf` → `{employeeId, employeeNumber, employeeName, asOf, current, history[]}` | admin, hr |
+| `PUT /payroll/employees/{employeeId}/salary` | `{baseSalary, effectiveFrom, note}` (new date = new history row; same date = correction) | admin, hr |
+| `GET` / `POST /payroll/employees/{employeeId}/pay-items`, `PUT` / `DELETE .../pay-items/{id}` | `{componentId, amount?, percent?, effectiveFrom, effectiveTo?}` | admin, hr |
+| `POST /payroll/runs` (201) | `{period}` | admin, hr |
+| `GET /payroll/runs` | `?page&pageSize&status&year` | admin, hr |
+| `GET /payroll/runs/{id}` | summary incl. totals and `warnings[]` | admin, hr |
+| `POST /payroll/runs/{id}/calculate` | draft or calculated (recalculate) | admin, hr |
+| `POST /payroll/runs/{id}/approve`, `/lock` | calculated -> approved -> locked | **admin only** |
+| `POST /payroll/runs/{id}/void` | `{reason}`; draft/calculated (hr, admin), approved (admin); locked cannot be voided | admin, hr |
+| `GET /payroll/runs/{id}/payslips` | `?page&pageSize&search` | admin, hr |
+| `GET /payroll/runs/{id}/payslips/{payslipId}` | payslip with `lines[]` | admin, hr |
+| `GET /payroll/runs/{id}/export` | `?format=csv\|xlsx` (formula-safe, max 50,000 rows) | admin, hr |
+| `GET /payroll/runs/{id}/payslips/{payslipId}/pdf` | `application/pdf` (any run status) | admin, hr |
+| `GET` / `PUT /payroll/employees/{employeeId}/bank-account` | `{bankName, bankCode?, accountNumber, accountHolder}` -> `{employeeId, employeeNumber, employeeName, configured, bankName, bankCode, accountNumber, accountNumberMasked, accountHolder, updatedAt}` | admin, hr |
+| `GET /payroll/runs/{id}/bank-file` | `?format=csv` (approved or locked runs only, else 409) | **admin only** |
+| `GET /payroll/runs/{id}/bank-file/summary` | `{runId, period, includedCount, total, missing:[{employeeId, employeeNumber, employeeName, reason}]}`, reason `no_bank_account` or `zero_net` | **admin only** |
+
+Employee self-service (outside `/payroll`: any signed-in tenant user whose account is linked to an employee; the
+employee always comes from the token, never from a path or query value, so only the caller's own payslips are
+reachable; a platform token or an account without an employee gets 403):
+
+| Endpoint | Output |
+|---|---|
+| `GET /me/payslips` `?page&pageSize&year` | `{items:[{id, period, gross, totalDeductions, net, runStatus}], pagination}` newest period first |
+| `GET /me/payslips/{id}` | `{id, period, gross, totalDeductions, net, runStatus, companyName, employeeNumber, employeeName, baseSalary, basePay, overtimePay, employedDays, periodDays, workingDayBasis, overtimeMinutes, unpaidLeaveDays, absentDays, lines:[{code, name, kind, source, amount, taxable}]}` |
+| `GET /me/payslips/{id}/pdf` | `application/pdf`, `Content-Disposition: attachment` |
+
+Only payslips of runs with status `approved` or `locked` are visible (never draft, calculated or voided). A payslip
+that belongs to someone else, to another tenant, to a run that is not visible, or that does not exist is the same
+`404` (never `403`). Every list, read and PDF download is audited (`payslip` actions `self_list`, `self_read`,
+`self_pdf`); a failed audit write refuses the request. Responses carry `Cache-Control: no-store`.
+
+**Payslip PDF** (`internal/module/payroll/pdf.go`): rendered server-side from the immutable payslip snapshot with
+`github.com/go-pdf/fpdf` (pure Go, MIT, the maintained fork of gofpdf; no CGO, works with `CGO_ENABLED=0`). A4 layout:
+company name, period, employee number and name, department and position (best effort), earnings and deductions
+tables, gross / deductions / net, working facts (days employed, working-day basis, overtime, unpaid leave, absent
+days) and the footer "Generated by siHR - <time in the company time zone>" with page numbers. Amounts use the
+Indonesian format (`Rp 1.234.567`). It uses the built-in Helvetica font, so characters outside Latin-1 / cp1252
+print as `?` (embedding a TTF font is a follow-up). Long names are shortened to their cell and any number of lines
+paginates. HR / admin downloads go through `/payroll/runs/{id}/payslips/{payslipId}/pdf` (audit action `pdf`).
+
+**Bank account** (`employee_bank_account`): one live row per employee; a `PUT` retires the old row (soft delete, kept
+as history) and inserts the new one. Account number: digits only, 5 to 20 (spaces and hyphens are stripped);
+holder name and bank name required. Only tenant admin and HR can read or write it; the full number is returned only
+there. The audit trail and logs hold the masked number (`******7890`), never the full one. The number is stored in
+plain text in the database (column encryption / a KMS is a follow-up); do not copy it into support tickets.
+
+**Bank transfer file** (generic CSV, UTF-8 with BOM, formula-safe through `internal/export`): columns
+`employeeNumber, accountHolder, bankName, bankCode, accountNumber, amount, description`; `amount` is the net in whole
+rupiah, `description` is `Gaji <yyyy-MM>`. Employees without a bank account, and employees with a net of 0, are not in
+the file; `/bank-file/summary` lists them with the reason. Spreadsheet programs may show long account numbers in
+scientific notation or drop leading zeros: import the column as text. Bank-specific formats (BCA, Mandiri
+KlikBisnis, ...) are not built (follow-up). Generating the file or the summary is audited (`bank_file`,
+`bank_file_summary`, with counts and total only).
+
+**Payslip notification**: when a run is approved every employee with a payslip gets one notification of type
+`payslip.available` (title `Payslip <yyyy-MM> is available`, body without amounts, `data = {id: <payslip id>,
+employeeId}`; deep link: open `GET /me/payslips/{id}`) through the notification dispatcher, so push (FCM) and email
+(SMTP; `payslip.available` is on the email allow-list) follow the existing configuration. It is sent after the
+approval is committed, in the request, with a 25 s budget; a failure is logged and never fails the approval. Very
+large companies should move this to a queue (follow-up).
+
+Calculation (`internal/module/payroll/calc.go`, pure functions): base pay = base salary x employed days / calendar
+days of the month (joiners and leavers); percent components are a percent of that base pay, fixed components are
+not pro-rated; overtime = approved paid minutes per work date at `base / overtimeDivisor` per hour, the first hour
+of a day at `overtimeFirstHourPercent`, the rest at `overtimeNextHourPercent`; unpaid leave days (approved leave of
+types with `isPaid=false`) and absent days (attendance computation, inside the employed days) each cost
+`base / working-day basis` per day (full, not pro-rated, salary); the basis is the roster's scheduled days of the
+month (fallback `fixedWorkingDays`, 22 by default) or always `fixedWorkingDays`. Every line is rounded to whole
+rupiah, gross = earning lines, deductions = deduction lines, `net = max(0, gross - deductions)` (`floored` and the
+`net_floored` warning when raised to 0). Employees with no salary in force are `warnings[]` of the run, not failures.
+Employees that are inactive, joined after the month or left before it are skipped. `StatutoryCalculator`
+(default `NoopStatutory`) is the hook for BPJS / PPh 21 (stage 4, below): its lines are added to the payslip before the totals.
+Payslips and lines are snapshots: a recalculation (draft/calculated only) soft-deletes and rewrites them; approved
+and locked runs are never touched.
+
+### Payroll stage 4: statutory deductions (BPJS + PPh 21)
+
+> **NOT TAX ADVICE. Verify everything against PMK 168/2023 (lampiran), PP 58/2023, UU HPP and the BPJS letters.**
+> Every default below was taken from **third-party summaries**, not from the official texts. They are flagged
+> `needsVerification: true` in the API until a **tenant admin** confirms them, and a run cannot be approved while
+> statutory calculation is on and the rules are unconfirmed. The owner or an accountant must check each figure
+> before the first real payroll. The software developer and this README are not tax or legal advisors.
+
+**Principle: rates are data.** No tax or BPJS figure is in the calculation code (`statutory_calc.go` is pure functions
+over values passed in). Everything lives in per-tenant tables, effective dated (`effective_from`, always the first of a
+month; the version with the latest date not after the pay month is used), seeded with defaults on the first read of
+`GET /payroll/statutory/settings`, changed by tenant admins only and audited. Every payslip stores a JSON snapshot of the
+rule versions and parameters it was calculated with (`statutorySnapshot`).
+
+Statutory calculation is **off by default** per tenant (`statutoryEnabled=false`): runs are then exactly the stage 1-3 runs
+(same lines, totals, export columns). The hook is `StatutoryCalculator` (`statutory.go`); `RuleStatutory` implements it and the
+optional `StatutoryRunStarter`, so a run loads the rules, tax profiles and year-to-date figures once. The run logic only
+appends the returned lines.
+
+**Tables** (migrations 000040-000048): `statutory_setting`, `statutory_rate`, `statutory_bracket`, `statutory_ptkp`,
+`statutory_ter_rate`, `statutory_confirmation`, `employee_tax_profile`; new columns on `payroll_run` (`employer_cost_total`,
+`statutory_applied`) and `payslip` (`employer_cost_total`, `taxable_income`, `pension_contribution`, `pph21`, `statutory_snapshot`).
+All `down.sql` files are placeholders, like the earlier ones.
+
+**Endpoints** (all under `/api/v1/payroll`; read = tenant admin and HR, write = tenant admin only; managers and employees 403):
+
+| Endpoint | Body / query | Who |
+|---|---|---|
+| `GET` / `PUT /statutory/settings` | `{statutoryEnabled, jkkRatePercent, includeEmployerBpjsAsTaxable, nonNpwpSurchargeEnabled, nonNpwpSurchargePercent?, biayaJabatanPercent?, biayaJabatanMonthlyCap?, umkFloor?}` -> same + `jkkRiskClasses, needsVerification, confirmedBy, confirmedAt, rulesNeedVerification, disclaimer` | read admin+hr, write admin |
+| `GET /statutory/rates` | `{items:[{id, program kes\|jht\|jp\|jkm, effectiveFrom, employeePercent, employerPercent, wageCap (0 = none), note, needsVerification, confirmedBy, confirmedAt, inForce}], disclaimer}` | admin, hr |
+| `PUT /statutory/rates` | `{program, effectiveFrom yyyy-MM-01, employeePercent, employerPercent, wageCap, note}`: same (program, date) is corrected, a new date adds a version | admin |
+| `GET` / `PUT /statutory/brackets` | `{effectiveFrom, brackets:[{lowerBound, upperBound (null on the last), ratePercent}]}` (whole version) -> `{items:[{effectiveFrom, needsVerification, confirmedBy, confirmedAt, inForce, brackets[]}]}` | read admin+hr, write admin |
+| `GET` / `PUT /statutory/ptkp` | `{effectiveFrom, values:[{status, annualAmount}]}` (all eight statuses) -> items with `values:[{status, terCategory, annualAmount}]` | read admin+hr, write admin |
+| `GET /statutory/ter` | `?category=A\|B\|C` -> `{items:[{category, effectiveFrom, needsVerification, confirmedBy, confirmedAt, inForce, brackets:[{lowerBound, upperBound, ratePercent}]}], missingCategories[], disclaimer}` | admin, hr |
+| `POST /statutory/ter/import` | `?dryRun=true\|false` (**default true**). Multipart: form field `file` (CSV, max 1 MiB) + `effectiveFrom`; or JSON `{effectiveFrom, csv}` or `{effectiveFrom, rows:[{category, lowerBound, upperBound, ratePercent}]}` -> `{dryRun, valid, imported, effectiveFrom, rowCount, categories:[{category, rowCount, firstRatePercent, lastRatePercent, lastLowerBound, replaces}], errors:[{line, field, message}]}` | admin |
+| `POST /statutory/confirm` | `{note?}` (body optional) -> `{confirmedBy, confirmedAt, ruleCount, ruleVersions:[{type, key, effectiveFrom}]}` | admin |
+| `GET` / `PUT /employees/{employeeId}/tax-profile` | `{ptkpStatus, taxNumber?, taxEnabled, bpjsKesehatan, bpjsJht, bpjsJp}` -> `{employeeId, employeeNumber, employeeName, configured, ptkpStatus, terCategory, taxNumber, taxNumberMasked, hasTaxNumber, taxEnabled, bpjsKesehatan, bpjsJht, bpjsJp, updatedAt}` | read admin+hr (HR gets `taxNumber` empty, only the masked form), write admin |
+| `GET /runs/{id}/statutory-report` | CSV: `period, employeeNumber, employeeName, taxableIncome, bpjsKesehatanEmployee/Employer, bpjsJhtEmployee/Employer, bpjsJpEmployee/Employer, bpjsJkkEmployer, bpjsJkmEmployer, pph21, employeeBpjsTotal, employerCostTotal` + a Total row. A filing-preparation aid, **not** an official e-filing format | admin, hr |
+
+Run and payslip outputs gain: run `employerCostTotal`, `statutoryApplied`; payslip summary `employerCostTotal`; payslip detail
+`employerCosts[]` (same shape as `lines[]`, kind `employer_cost`) and `statutorySnapshot` (JSON or null); the export gets the columns
+`employeeBpjs, pph21, employerCost` (only for runs calculated with statutory on). `lines[]` of the payslip and of `/me/payslips`
+never contain employer costs. Run `warnings[]` (`{employeeId, employeeNumber, employeeName, code, message}`) gain the codes below.
+
+**Payslip lines** (source `statutory`): employee share, kind `deduction`: `BPJS_KES_EMP`, `BPJS_JHT_EMP`, `BPJS_JP_EMP`, `PPH21`.
+Employer share, kind `employer_cost` (stored on the payslip and totalled on the run; **not** part of gross, deductions or net):
+`BPJS_KES_ER`, `BPJS_JHT_ER`, `BPJS_JP_ER`, `BPJS_JKK_ER`, `BPJS_JKM_ER`. Zero amounts produce no line.
+
+**Warnings**: `tax_table_missing`, `rules_unconfirmed`, `rates_missing` are **blocking** (approve answers 409 with the reason; fix, then
+recalculate); `tax_overpaid`, `tax_profile_missing`, `ytd_incomplete` are informational. `rules_unconfirmed` and `rates_missing` are run-level
+(empty `employeeId`).
+
+**Approval gate** (`POST /runs/{id}/approve`): 409 when statutory calculation is on and (a) the run was calculated before it was switched on,
+(b) the run carries a blocking warning. Confirming after a calculation does not unblock the old run: recalculate it.
+
+**BPJS calculation** (per employee, on the full monthly base salary, not pro-rated; `CalcBPJS`): rate x wage, wage limited to the program's
+`wageCap` when it is not 0; Kesehatan wage first raised to `umkFloor` when one is set; JHT, JKK, JKM have no cap (cap 0 in their rows);
+each amount rounded half up to whole rupiah. An employee only pays and costs a program they are enrolled in (profile flags `bpjsKesehatan`,
+`bpjsJht`, `bpjsJp`); JKK and JKM, which have no flag, apply when the employee is enrolled in JHT **or** JP. JKK uses the setting
+`jkkRatePercent` (must be one of 0.24, 0.54, 0.89, 1.27, 1.74); JKM, JHT, JP, Kesehatan come from the rates table.
+
+**PPh 21** (only when the profile has `taxEnabled`):
+- *Taxable income of the month* = base pay + overtime + earnings flagged `taxable` (the hook's `TaxableGross`), plus, when
+  `includeEmployerBpjsAsTaxable` (default true), the employer Kesehatan, JKK and JKM amounts. Unpaid-leave / absent deductions do not reduce it (simplification).
+- *January to November* (TER): rate looked up in the imported TER table of the employee's category (A = TK/0, TK/1, K/0; B = TK/2, TK/3, K/1, K/2;
+  C = K/3) by taxable income; tax = taxable income x rate. No surcharge in this method. Without a table for the category: `tax_table_missing`, no
+  `PPH21` line.
+- *December and the leaving month* (the month of the employee's termination date): annual calculation.
+  year taxable = year-to-date taxable (payslips of **approved or locked** runs of the same year before this period) + this month;
+  biaya jabatan = min(`biayaJabatanPercent` of it, `biayaJabatanMonthlyCap` x months worked), months worked = earlier payslips + 1 (so a joiner is pro-rated);
+  less the employee JHT + JP of the year; less the annual PTKP of the status (not pro-rated); the result (PKP) is rounded **down to whole thousands**;
+  tax by the progressive brackets (marginal), x (1 + `nonNpwpSurchargePercent`) when `nonNpwpSurchargeEnabled` and the profile has no tax number
+  (NPWP/NIK); minus the PPh 21 already withheld in the system. The result is the withholding of the month; negative -> 0 and `tax_overpaid`
+  (refunds are out of scope). `ytd_incomplete` warns when an earlier month of the year is missing or was calculated with statutory off.
+- Amounts are rounded half up per line. Unit tests (`statutory_calc_test.go`) show the arithmetic of every case.
+
+**Confirmation workflow**: (1) read `GET /statutory/settings`, `rates`, `brackets`, `ptkp`; (2) import the **official** TER table
+(`ter/import`, preview with `dryRun=true` first); (3) correct anything that differs from the official sources (`PUT`); (4) `POST /statutory/confirm`
+(records who, when and which versions in `statutory_confirmation` and the audit trail); (5) `PUT /statutory/settings` with `statutoryEnabled=true`;
+(6) create tax profiles; (7) calculate. Any later change to a rule row (or a parameter other than the on/off switch) makes it `needsVerification`
+again.
+
+**TER import rules** (CSV header `category,lowerBound,upperBound,ratePercent`; UTF-8, BOM allowed, max 1 MiB / 3,000 rows): category A, B or C;
+per category the first bracket starts at 0, brackets ascend in file order with no gap or overlap (bounds are inclusive whole rupiah, so each
+`lowerBound` = previous `upperBound` + 1), only the last bracket is open ended (empty `upperBound`) and it must be, rate 0 to 100 with at most four decimals.
+Rows replace the table of the same category and `effectiveFrom`; categories not in the file are untouched. Invalid: dry run answers 200 `valid:false` with
+`errors[]`, a real import answers 422 and stores nothing. **No TER bracket is seeded** (third-party tables disagree; the official one is the lampiran of
+PMK 168/2023).
+`db/seed/ter_table_SAMPLE_UNVERIFIED.csv` is a *fictional* table in the right shape for tests and dev only (a CSV cannot carry a comment, so the
+warning lives here and in the file name); `db/seed/seed_dev.sql` loads the same figures for tenant ACME in **dev only**. Never import it into a real tenant.
+
+**Defaults seeded** (all unverified; from third-party summaries): BPJS Kesehatan employee 1% / employer 4%, wage cap Rp 12,000,000; JHT 2% / 3.7%, no cap;
+JP 1% / 2%, cap Rp 10,547,400 until Feb 2026 and Rp 11,086,300 from 2026-03-01 (adjusted each March: add a new row with the new date); JKK employer 0.24%
+(risk class I); JKM employer 0.3%; no UMK floor. PTKP per year: TK/0 54,000,000; TK/1 and K/0 58,500,000; TK/2 and K/1 63,000,000; TK/3 and K/2 67,500,000;
+K/3 72,000,000. Brackets: 0-60M 5%, 60-250M 15%, 250-500M 25%, 500M-5B 30%, above 5B 35%. Non-NPWP surcharge on, 20%. Biaya jabatan 5%, max Rp 500,000 per month.
+The brackets and PTKP start 2024-01-01, the BPJS rates 2026-01-01 (a pay month before a rule's first date has no rule: `rates_missing` / `tax_table_missing`).
+
+**Out of scope / limitations**: THR, bonus and other irregular one-off income (taxed on their own rules); refunds of overpaid tax; PTKP/dependants changes
+mid-year; foreign employees, severance and pension payouts; BPJS salary base other than the base salary (fixed allowances are not included in the wage);
+BPJS contribution caps below the minimum wage; the e-filing formats (e-Bupot, BPJS upload files); tax paid by the employer (gross-up); the year-to-date uses
+only approved/locked runs of this system (no opening balances for payroll run elsewhere before go-live: use a run per earlier month or accept `ytd_incomplete`).
+Only a program-level rate/cap is dated: the settings row (JKK class, surcharge, biaya jabatan, UMK floor) is edited in place, audited with before and after,
+and the values used are in each payslip's snapshot.
+
+**Go-live checklist**
+1. Have an accountant check every default (settings, rates, brackets, PTKP) against PMK 168/2023, UU HPP and the current BPJS letters; correct them with `PUT`.
+2. Import the official TER table (A, B, C) with `dryRun=true`, review the preview, import for real.
+3. Confirm with `POST /statutory/confirm`.
+4. Create a tax profile for every employee (PTKP status, NPWP/NIK, BPJS flags); no profile = no statutory line (`tax_profile_missing`).
+5. Run a parallel month: compare the system's BPJS and PPh 21 per employee with the payroll you did before.
+6. If you start mid-year, remember the December calculation needs every earlier month of the year as an approved/locked run with statutory on.
+7. Switch `statutoryEnabled` on at the start of a tax year if possible (otherwise December is understated/overstated: `ytd_incomplete`).
+8. Update the JP cap every March and re-confirm.
+9. Keep the audit trail: every rule change, import, confirmation and tax profile access is recorded (the tax number appears masked only).
 
 ## Design decisions (open PRD questions and defaults)
 
@@ -500,7 +707,7 @@ mobile employees). A user only ever sees and changes their own rows; another use
 | `GET /consents/me` | | `{items:[{id,kind,policyVersion,acceptedAt}], pagination}` latest record per kind |
 
 `type` is one of the `notify.Type*` values (`leave.submitted`, `leave.reviewed`, `overtime.submitted`,
-`attendance.pending_approval`, `roster.published`, ...). `data` carries deep-link ids only. Push payloads
+`attendance.pending_approval`, `roster.published`, `payslip.available` (`data.id` = payslip id), ...). `data` carries deep-link ids only. Push payloads
 (FCM `data`) are `{type, id?, employeeId?, notificationId}`; the notification text is the push title/body.
 
 Decisions:
@@ -509,7 +716,7 @@ Decisions:
   then resolved to active tenant users (`UserIDs`, `EmployeeIDs`, `Roles`, de-duplicated, same tenant only), one
   `notification` row is stored per user, a push goes to each of their active `device_token`s (when FCM is on)
   and an email to the users with an address for the allow-listed types `leave.reviewed`, `overtime.reviewed`,
-  `attendance.correction_reviewed`, `roster.published` (when SMTP is on).
+  `attendance.correction_reviewed`, `roster.published`, `payslip.available` (when SMTP is on).
 - **Links are email-only.** `account.invite` and `account.password_reset` are only emailed to `Message.Email`
   (with the link); they are never stored in the center, never pushed, never logged unless `logLinks` is on.
   `Message.Data` is filtered to `id` and `employeeId` before it is stored or pushed.
@@ -589,6 +796,7 @@ refresh lifetime of each token.
   windows, overtime before the shift start, overtime multipliers / pay rates, public-holiday rate rules,
   overtime balance or compensatory time off.
 - `scripts/seed.sh` (API-based seeder) was not extended for leave; `db/seed/seed_dev.sql` has the demo data.
+- Payroll stage 4+: statutory BPJS / PPh 21 (hook only), bank-specific transfer formats (BCA, Mandiri KlikBisnis), TTF fonts in the payslip PDF, encrypted bank account numbers, queued payslip notifications, split-month salary changes (the salary in force on the employee's last day of the month is used), a payroll month lock for approved overtime/leave changes.
 - Rollback SQL in `*.down.sql` (owner action, see Migrations).
 
 ## Testing
@@ -597,6 +805,6 @@ refresh lifetime of each token.
 fence), clock decisions (in/out of range, mock, accuracy, offline), work-date resolution for night
 shifts, late/early/absent computation incl. grace and cross-midnight shifts, shift windows and roster
 warnings, template cycles, company-code validation, tenant lifecycle and employee cap, sign-up,
-login/enumeration/suspension/rate-limit/device-binding/invite flows, leave (working-day counting incl. holidays, half days, cross-year and roster day offs; balance reserve/commit/release/restore; overlap detection; approver and cancel rules; allocation; calendar scoping; CSV safety; overtime (rounding, cross-midnight durations, minimum / daily / monthly caps at submit and approval, claim-vs-attendance, overlap, leave days, approver and cancel rules incl. closed months, `canDecide` / `canCancel`, summary and CSV, HTTP RBAC and envelope); the roster `leave_conflict` and attendance `on_leave` integration with the real services; HTTP RBAC, multipart upload and envelope), JWT issuing/verification and portal
+login/enumeration/suspension/rate-limit/device-binding/invite flows, leave (working-day counting incl. holidays, half days, cross-year and roster day offs; balance reserve/commit/release/restore; overlap detection; approver and cancel rules; allocation; calendar scoping; CSV safety; overtime (rounding, cross-midnight durations, minimum / daily / monthly caps at submit and approval, claim-vs-attendance, overlap, leave days, approver and cancel rules incl. closed months, `canDecide` / `canCancel`, summary and CSV, HTTP RBAC and envelope); payroll (calculation: pro-rating, overtime tiers, unpaid leave, absent, floors, rounding, joiners/leavers; run state machine, role denial, tenant isolation, audit on salary read/change, export safety, repository SQL; payslip self-service (own payslips only, approved/locked only, 404 for others and other tenants, audit), payslip PDF rendering and pagination, `payslip.available` notifications that never fail the approval, bank account validation and masking, bank file contents, exclusions and RBAC); the roster `leave_conflict` and attendance `on_leave` integration with the real services; HTTP RBAC, multipart upload and envelope), JWT issuing/verification and portal
 separation, CSV import parsing and formula-injection safety, tenant isolation of the data layer, and HTTP
 envelope/auth/RBAC behaviour; notifications (recipient resolution by user / employee / role, de-duplication, tenant isolation, own-rows-only read/mark-read, email-only link types, data allow-list, email allow-list, failure isolation, invalid-token deactivation), device-token register/refresh/move/unregister incl. cross-tenant, FCM (JWT signing, token caching, error mapping) and SMTP (envelope, auth, header-injection safety) against local fake servers, consent history and the clock-in consent gate, and notification config validation. FCM and SMTP are not exercised against the real services. Repository integration tests against a live PostgreSQL are not included.

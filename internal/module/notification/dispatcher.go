@@ -30,7 +30,7 @@ var linkTypes = []string{notify.TypeInvite, notify.TypePasswordReset}
 // emailTypes is the allow-list of event types also emailed to users who have an email address
 // (outcomes the employee should not miss). Everything else stays in-app and push.
 var emailTypes = []string{
-	notify.TypeLeaveReviewed, notify.TypeOvertimeReviewed, notify.TypeCorrectionReviewed, notify.TypeRosterPublished,
+	notify.TypeLeaveReviewed, notify.TypeOvertimeReviewed, notify.TypeCorrectionReviewed, notify.TypeRosterPublished, notify.TypePayslipAvailable,
 }
 
 // dataKeys is the allow-list of Message.Data keys stored and pushed: deep-link ids only.

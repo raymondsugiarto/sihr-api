@@ -27,6 +27,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/notification"
 	"github.com/yourorg/hr-api/internal/module/organization"
 	"github.com/yourorg/hr-api/internal/module/overtime"
+	"github.com/yourorg/hr-api/internal/module/payroll"
 	"github.com/yourorg/hr-api/internal/module/platform"
 	"github.com/yourorg/hr-api/internal/module/report"
 	"github.com/yourorg/hr-api/internal/module/roster"
@@ -138,6 +139,17 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 		Departments: orgSvc, Audit: auditSvc,
 	})
 
+	// Payroll reads employees, attendance, approved overtime and unpaid leave, so it is built last.
+	// Statutory deductions (BPJS, PPh 21) are calculated from the tenant's own rule tables; the
+	// calculation is off per tenant until a tenant admin switches it on (payroll_setting-like switch
+	// in statutory_setting), so a tenant that never does keeps the plain stage 1-3 run.
+	statRepo := payroll.NewGormStatutoryRepository(db)
+	payrollSvc := payroll.NewService(payroll.Deps{
+		Repo: payroll.NewGormRepository(db), Tx: tx, Employees: empSvc, Attendance: attSvc, Overtime: overtimeSvc,
+		Leave: leave.NewUnpaidLeaveReader(leaveRepo), Settings: tenants, Audit: auditSvc, Statutory: payroll.NewRuleStatutory(statRepo), StatRepo: statRepo,
+		Company: tenantSvc, Org: empSvc, Notifier: notifier, Log: log,
+	})
+
 	return &Modules{
 		Platform: platformSvc,
 		Handlers: []app.Module{
@@ -153,6 +165,7 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 			overtime.NewHandler(overtimeSvc, merchantAuth),
 			approval.NewHandler(approvalSvc, merchantAuth),
 			report.NewHandler(reportSvc, merchantAuth),
+			payroll.NewHandler(payrollSvc, merchantAuth),
 			notification.NewHandler(notification.NewService(notification.NewGormRepository(db)), merchantAuth),
 			consent.NewHandler(consentSvc, merchantAuth),
 		},

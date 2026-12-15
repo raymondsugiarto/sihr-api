@@ -24,6 +24,7 @@ const (
 	TypeOvertimeSubmitted   = "overtime.submitted"
 	TypeOvertimeReviewed    = "overtime.reviewed"
 	TypeOvertimeCancelled   = "overtime.cancelled"
+	TypePayslipAvailable    = "payslip.available" // Data["id"] is the payslip id (GET /me/payslips/{id})
 )
 
 // Message is one notification to one or more tenant users or employees.

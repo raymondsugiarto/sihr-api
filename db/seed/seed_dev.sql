@@ -1,6 +1,6 @@
 -- =====================================================================================
 -- DEV-ONLY demo data for the HR SaaS API. Never run against staging/production.
--- Run once on a freshly migrated, empty database (all 31 migrations applied):
+-- Run once on a freshly migrated, empty database (all 48 migrations applied):
 --   psql -U postgres -d hr -f db/seed/seed_dev.sql
 --
 -- Demo logins (passwords are bcrypt-hashed below):
@@ -299,5 +299,84 @@ INSERT INTO consent_record (id, tenant_id, user_id, employee_id, kind, policy_ve
 ('76000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000004', '30000000-0000-4000-8000-000000000003',
  'location', '2026-12', '2026-11-30 07:30+07', '127.0.0.1', '2026-11-30 07:30+07', '2026-11-30 07:30+07')
 ON CONFLICT (id) DO NOTHING;
+
+-- ---------- Payroll (stages 1-2): settings, components, salaries, pay items ----------
+-- DEV ONLY demo salaries for the ACME employees. No payroll run is seeded: create one with
+-- POST /api/v1/payroll/runs {"period":"2026-11"} then /calculate.
+INSERT INTO payroll_setting (id, tenant_id, pay_day, working_day_basis, fixed_working_days, overtime_divisor,
+                             overtime_first_hour_percent, overtime_next_hour_percent, deduct_unpaid_leave, deduct_absent, created_at, updated_at) VALUES
+('78000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 25, 'roster', 22, 173, 150, 200, true, true, now(), now());
+
+INSERT INTO pay_component (id, tenant_id, code, name, kind, calc, default_amount, default_percent, taxable, active, created_at, updated_at) VALUES
+('79000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 'MEAL',      'Meal allowance',      'earning',   'fixed',           500000, 0, true,  true, now(), now()),
+('79000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 'TRANSPORT', 'Transport allowance', 'earning',   'fixed',           300000, 0, false, true, now(), now()),
+('79000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', 'POSITION',  'Position allowance',  'earning',   'percent_of_base', 0,      10, true,  true, now(), now()),
+('79000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', 'LOAN',      'Employee loan',       'deduction', 'fixed',           250000, 0, false, true, now(), now());
+
+INSERT INTO employee_salary (id, tenant_id, employee_id, base_salary, effective_from, note, created_by, created_at, updated_at) VALUES
+('77000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000001', 15000000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', 18000000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000003', 6500000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000004', 6000000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000005', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000005', 5500000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000006', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000006', 5200000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000007', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000007', 5200000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000008', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000008', 6200000, '2026-01-01', 'Seed: initial salary', NULL, now(), now()),
+('77000000-0000-4000-8000-000000000101', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000008', 6900000, '2026-07-01', 'Seed: mid-year raise', NULL, now(), now());
+
+-- Everyone gets meal + transport; the managers (EMP-0001, EMP-0002) a position allowance; Fajar a loan repayment.
+INSERT INTO employee_pay_item (id, tenant_id, employee_id, component_id, amount, percent, effective_from, effective_to, created_at, updated_at)
+SELECT 'c' || substr(md5(e.id || c.id), 2, 7) || '-0000-4000-8000-' || substr(md5(c.id || e.id), 1, 12), e.tenant_id, e.id, c.id, NULL, NULL, '2026-01-01', NULL, now(), now()
+FROM employee e JOIN pay_component c ON c.tenant_id = e.tenant_id
+WHERE e.tenant_id = '10000000-0000-4000-8000-000000000001' AND c.code IN ('MEAL', 'TRANSPORT');
+INSERT INTO employee_pay_item (id, tenant_id, employee_id, component_id, amount, percent, effective_from, effective_to, created_at, updated_at) VALUES
+('7a000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000001', '79000000-0000-4000-8000-000000000003', NULL, NULL, '2026-01-01', NULL, now(), now()),
+('7a000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', '79000000-0000-4000-8000-000000000003', NULL, 12.5, '2026-01-01', NULL, now(), now()),
+('7a000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000006', '79000000-0000-4000-8000-000000000004', 300000, NULL, '2026-11-01', '2027-04-30', now(), now());
+
+-- DEV ONLY fake bank accounts (made-up numbers) so the bank transfer file has rows. Employee 8 (EMP-0008) has none on purpose: it shows up as "no_bank_account" in the bank file summary.
+INSERT INTO employee_bank_account (id, tenant_id, employee_id, bank_name, bank_code, account_number, account_holder, created_by, created_at, updated_at)
+SELECT '7b000000-0000-4000-8000-00000000000' || right(e.id, 1), e.tenant_id, e.id, b.bank_name, b.bank_code, b.account_number, e.full_name, NULL, now(), now()
+FROM employee e
+JOIN (VALUES ('30000000-0000-4000-8000-000000000001', 'BCA',     '014', '0011223341'),
+             ('30000000-0000-4000-8000-000000000002', 'Mandiri', '008', '1230099887766'),
+             ('30000000-0000-4000-8000-000000000003', 'BNI',     '009', '0456789012'),
+             ('30000000-0000-4000-8000-000000000004', 'BRI',     '002', '012301009988776'),
+             ('30000000-0000-4000-8000-000000000005', 'BCA',     '014', '0011223357'),
+             ('30000000-0000-4000-8000-000000000006', 'Mandiri', '008', '1230099887788'),
+             ('30000000-0000-4000-8000-000000000007', 'BNI',     '009', '0456789034')
+     ) AS b(employee_id, bank_name, bank_code, account_number) ON b.employee_id = e.id
+WHERE e.tenant_id = '10000000-0000-4000-8000-000000000001';
+
+-- ---------- Payroll stage 4: tax profiles and a SAMPLE TER table (DEV ONLY) ----------
+-- Statutory calculation stays OFF: the statutory_setting row (switch, BPJS rates, progressive brackets, PTKP) is created by
+-- the API on the first read of GET /api/v1/payroll/statutory/settings, with statutoryEnabled=false and everything flagged
+-- needsVerification. A tenant admin switches it on with PUT /payroll/statutory/settings and confirms with POST /payroll/statutory/confirm.
+-- The tax numbers below are made up. The TER rows are a FICTIONAL SAMPLE (same shape as db/seed/ter_table_SAMPLE_UNVERIFIED.csv),
+-- NOT the official PMK 168/2023 table: never load them into a real tenant, import the official table instead.
+-- Employee 3 and 7 have no tax number (non-NPWP surcharge in the annual calculation), 5 is not enrolled in JHT / JP and has PPh 21 switched off.
+INSERT INTO employee_tax_profile (id, tenant_id, employee_id, ptkp_status, tax_number, tax_enabled, bpjs_kesehatan, bpjs_jht, bpjs_jp, created_at, updated_at) VALUES
+('7c000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000001', 'K/1', '099999900000001', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', 'K/2', '099999900000002', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000003', 'TK/0', '', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000004', 'TK/0', '099999900000004', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000005', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000005', 'TK/0', '099999900000005', false, true, false, false, now(), now()),
+('7c000000-0000-4000-8000-000000000006', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000006', 'K/1', '099999900000006', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000007', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000007', 'TK/1', '', true, true, true, true, now(), now()),
+('7c000000-0000-4000-8000-000000000008', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000008', 'TK/0', '099999900000008', true, true, true, false, now(), now());
+
+INSERT INTO statutory_ter_rate (id, tenant_id, category, effective_from, sort_order, lower_bound, upper_bound, rate_percent, needs_verification, created_at, updated_at) VALUES
+('7e000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 'A', '2026-01-01', 0, 0, 5400000, 0, true, now(), now()),
+('7e000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 'A', '2026-01-01', 1, 5400001, 10000000, 1, true, now(), now()),
+('7e000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', 'A', '2026-01-01', 2, 10000001, 20000000, 2, true, now(), now()),
+('7e000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', 'A', '2026-01-01', 3, 20000001, 35000000, 3.5, true, now(), now()),
+('7e000000-0000-4000-8000-000000000005', '10000000-0000-4000-8000-000000000001', 'A', '2026-01-01', 4, 35000001, NULL, 5, true, now(), now()),
+('7e000000-0000-4000-8000-000000000006', '10000000-0000-4000-8000-000000000001', 'B', '2026-01-01', 0, 0, 6200000, 0, true, now(), now()),
+('7e000000-0000-4000-8000-000000000007', '10000000-0000-4000-8000-000000000001', 'B', '2026-01-01', 1, 6200001, 12000000, 1, true, now(), now()),
+('7e000000-0000-4000-8000-000000000008', '10000000-0000-4000-8000-000000000001', 'B', '2026-01-01', 2, 12000001, 25000000, 2.5, true, now(), now()),
+('7e000000-0000-4000-8000-000000000009', '10000000-0000-4000-8000-000000000001', 'B', '2026-01-01', 3, 25000001, NULL, 4.5, true, now(), now()),
+('7e000000-0000-4000-8000-000000000010', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 0, 0, 6600000, 0, true, now(), now()),
+('7e000000-0000-4000-8000-000000000011', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 1, 6600001, 15000000, 1.5, true, now(), now()),
+('7e000000-0000-4000-8000-000000000012', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 2, 15000001, NULL, 4, true, now(), now());
 
 COMMIT;
