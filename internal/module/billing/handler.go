@@ -1,13 +1,18 @@
 package billing
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/yourorg/hr-api/internal/apperror"
+	"github.com/yourorg/hr-api/internal/authn"
 	"github.com/yourorg/hr-api/internal/export"
+	"github.com/yourorg/hr-api/internal/payment/doku"
 	"github.com/yourorg/hr-api/internal/response"
 	"github.com/yourorg/hr-api/internal/validator"
 )
@@ -153,4 +158,42 @@ func download(h *Handler, name string, fn func(*Service, context.Context, string
 		c.Set(fiber.HeaderCacheControl, "no-store")
 		return response.File(c, f.Name, f.ContentType, f.Body)
 	}
+}
+
+// apiBase is where the app mounts modules; the feature gate matches paths relative to it.
+const apiBase = "/api/v1"
+
+// FeatureGuard is the merchant-auth guard that refuses modules the tenant's plan does not include
+// (leave, overtime, roster, payroll, reports on the free plan). Pass it to authn.Authenticate.
+func FeatureGuard(svc *Service) authn.Guard {
+	return func(c fiber.Ctx) error {
+		return svc.EnsureFeature(c.Context(), FeatureForPath(strings.TrimPrefix(c.Path(), apiBase)))
+	}
+}
+
+// gatewayToken answers DOKU's B2B token request in SNAP shape.
+func (h *Handler) gatewayToken(c fiber.Ctx) error {
+	var in struct {
+		GrantType string `json:"grantType"`
+	}
+	_ = json.Unmarshal(c.Body(), &in)
+	status, out := h.svc.GatewayToken(c.Context(), GatewayTokenRequest{ClientKey: strings.Clone(c.Get("X-CLIENT-KEY")),
+		Timestamp: strings.Clone(c.Get("X-TIMESTAMP")), Signature: strings.Clone(c.Get("X-SIGNATURE")), GrantType: in.GrantType})
+	if status == fiber.StatusOK {
+		c.Set("X-TIMESTAMP", doku.Timestamp(time.Now()))
+		c.Set("X-CLIENT-KEY", h.svc.SelfServe.Notifications.ClientID)
+	}
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	return c.Status(status).JSON(out)
+}
+
+// gatewayNotification answers DOKU's VA payment notification in SNAP shape. The raw body is verified
+// byte for byte, so it is copied before Fiber reuses its buffer.
+func (h *Handler) gatewayNotification(c fiber.Ctx) error {
+	status, out := h.svc.HandleNotification(c.Context(), NotificationRequest{
+		Method: c.Method(), Path: strings.Clone(c.Path()), Authorization: strings.Clone(c.Get(fiber.HeaderAuthorization)),
+		Timestamp: strings.Clone(c.Get("X-TIMESTAMP")), Signature: strings.Clone(c.Get("X-SIGNATURE")),
+		ExternalID: strings.Clone(c.Get("X-EXTERNAL-ID")), Body: bytes.Clone(c.Body()),
+	})
+	return c.Status(status).JSON(out)
 }

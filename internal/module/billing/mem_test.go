@@ -242,7 +242,7 @@ func (r *memRepo) DueSubscriptions(_ context.Context, today civil.Date) ([]Subsc
 	defer r.mu.Unlock()
 	var out []Subscription
 	for _, s := range r.subs {
-		if (s.Status == SubActive || s.Status == SubPastDue) && !s.NextInvoiceDate.After(today) {
+		if (s.Status == SubActive || s.Status == SubPastDue || s.Status == SubEnterprise) && !s.NextInvoiceDate.IsZero() && !s.NextInvoiceDate.After(today) {
 			out = append(out, s)
 		}
 	}

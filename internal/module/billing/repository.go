@@ -12,6 +12,7 @@ import (
 
 	"github.com/yourorg/hr-api/internal/civil"
 	"github.com/yourorg/hr-api/internal/database"
+	"github.com/yourorg/hr-api/internal/module/tenant"
 )
 
 const (
@@ -238,11 +239,11 @@ func (r *GormRepository) ListSubscriptions(ctx context.Context, status string, o
 	return rows, total, err
 }
 
-// DueSubscriptions returns the billable (active or past_due) subscriptions whose next invoice date has come.
+// DueSubscriptions returns the billable (active, past_due or enterprise) subscriptions whose next invoice date has come.
 func (r *GormRepository) DueSubscriptions(ctx context.Context, today civil.Date) ([]Subscription, error) {
 	var rows []Subscription
 	err := database.Live(ctx, r.db, tableSubscription).
-		Where("status IN ? AND next_invoice_date <= ?", []string{SubActive, SubPastDue}, today).
+		Where("status IN ? AND next_invoice_date <= ?", []string{SubActive, SubPastDue, SubEnterprise}, today).
 		Order("next_invoice_date, created_at").Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("list due subscriptions: %w", err)
@@ -532,4 +533,51 @@ func (r *GormRepository) MyPayments(ctx context.Context, invoiceID string) ([]Pa
 		return nil, err
 	}
 	return r.payments(q, invoiceID)
+}
+
+// ---- plan catalog seed ----
+
+// GormCatalogStore is the CatalogStore used by `server billing seed-plans`. Writes plan and plan_price
+// through GORM; reads only live rows.
+type GormCatalogStore struct{ db *gorm.DB }
+
+// NewGormCatalogStore wraps db.
+func NewGormCatalogStore(db *gorm.DB) *GormCatalogStore { return &GormCatalogStore{db: db} }
+
+const tablePlan = "plan"
+
+// LockPlanByCode returns the live plan with code, locked for update; the oldest wins if there are several.
+func (s *GormCatalogStore) LockPlanByCode(ctx context.Context, code string) (tenant.Plan, error) {
+	var p tenant.Plan
+	q := database.Live(ctx, s.db, tablePlan).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("code = ?", code).Order("created_at")
+	return p, database.Take(q, &p)
+}
+
+// CreatePlan inserts p.
+func (s *GormCatalogStore) CreatePlan(ctx context.Context, p tenant.Plan) error {
+	return database.Insert(ctx, s.db, tablePlan, &p)
+}
+
+// UpdatePlan writes every column of p.
+func (s *GormCatalogStore) UpdatePlan(ctx context.Context, p tenant.Plan) error {
+	return database.Update(ctx, s.db, tablePlan, p.ID, &p)
+}
+
+// LockPriceAt returns the live price version of planID starting on from, locked for update.
+func (s *GormCatalogStore) LockPriceAt(ctx context.Context, planID string, from civil.Date) (PlanPrice, error) {
+	var p PlanPrice
+	q := database.Live(ctx, s.db, tablePrice).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("plan_id = ? AND effective_from = ?", planID, from).Order("created_at")
+	return p, database.Take(q, &p)
+}
+
+// CreatePrice inserts p.
+func (s *GormCatalogStore) CreatePrice(ctx context.Context, p PlanPrice) error {
+	return database.Insert(ctx, s.db, tablePrice, &p)
+}
+
+// UpdatePrice writes every column of p.
+func (s *GormCatalogStore) UpdatePrice(ctx context.Context, p PlanPrice) error {
+	return database.Update(ctx, s.db, tablePrice, p.ID, &p)
 }

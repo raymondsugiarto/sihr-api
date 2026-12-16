@@ -36,6 +36,10 @@ import (
 //	POST   /platform/billing/invoices/:id/payments        manual payment confirmation
 //	GET    /platform/billing/invoices/:id/pdf
 //	POST   /platform/billing/payments/:paymentId/reverse  super_admin only
+//	PUT    /platform/billing/tenants/:tenantId/enterprise Enterprise contract (plan, terms, employee cap)
+//	POST   /platform/billing/invoices/:id/mark-paid       whole balance paid on a date, with a note (audited)
+//	POST   /platform/billing/invoices/:id/unmark-paid     reverse the payments of a paid invoice (audited)
+//	POST   /platform/billing/jobs/run                     the billing sweep on demand
 //
 // Merchant Portal (merchant token; tenant_admin only; the tenant comes from the token):
 //
@@ -44,6 +48,14 @@ import (
 //	GET /billing/invoices                 issued, paid and void invoices (never drafts)
 //	GET /billing/invoices/:id
 //	GET /billing/invoices/:id/pdf
+//	GET  /billing/catalog                 plans priced for the company, banks, upgrade suggestion
+//	POST /billing/checkout                buy or renew a self-serve plan: invoice + DOKU virtual account
+//	POST /billing/invoices/:id/pay        virtual account for an unpaid overage/checkout invoice
+//
+// Payment gateway (DOKU calls these; no user token, verified by signature; SNAP response shape):
+//
+//	POST /payments/doku/authorization/v1/access-token/b2b   token for DOKU's notifications
+//	POST /payments/doku/v1.1/transfer-va/payment            VA payment notification
 func (h *Handler) RegisterRoutes(r fiber.Router) {
 	staff := authn.RequireRoles(tenancy.RoleSuperAdmin, tenancy.RoleFinance)
 	super := authn.RequireRoles(tenancy.RoleSuperAdmin)
@@ -155,6 +167,10 @@ func (h *Handler) RegisterRoutes(r fiber.Router) {
 	p.Post("/invoices/:id/payments", idCreated("id", (*Service).RecordPayment, h))
 	p.Get("/invoices/:id/pdf", download(h, "id", (*Service).InvoicePDF))
 	p.Post("/payments/:paymentId/reverse", super, idBody("paymentId", (*Service).ReversePayment, h))
+	p.Put("/tenants/:tenantId/enterprise", idBody("tenantId", (*Service).SetEnterprise, h))
+	p.Post("/invoices/:id/mark-paid", idBody("id", (*Service).MarkPaid, h))
+	p.Post("/invoices/:id/unmark-paid", idBody("id", (*Service).UnmarkPaid, h))
+	p.Post("/jobs/run", plain((*Service).RunJobsAsStaff, h))
 
 	admin := authn.RequireRoles(tenancy.RoleTenantAdmin)
 	m := r.Group("/billing", h.merchantAuth, admin)
@@ -163,4 +179,11 @@ func (h *Handler) RegisterRoutes(r fiber.Router) {
 	m.Get("/invoices", query((*Service).MyInvoices, h))
 	m.Get("/invoices/:id", byID("id", (*Service).MyInvoice, h))
 	m.Get("/invoices/:id/pdf", download(h, "id", (*Service).MyInvoicePDF))
+	m.Get("/catalog", plain((*Service).Catalog, h))
+	m.Post("/checkout", body(true, (*Service).Checkout, h))
+	m.Post("/invoices/:id/pay", idBody("id", (*Service).PayInvoice, h))
+
+	g := r.Group("/payments/doku")
+	g.Post("/authorization/v1/access-token/b2b", h.gatewayToken)
+	g.Post("/v1.1/transfer-va/payment", h.gatewayNotification)
 }

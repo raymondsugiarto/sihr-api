@@ -64,15 +64,12 @@ type Tenant struct {
 }
 
 // AccessError reports whether users of the tenant may use the Merchant Portal / mobile app at now.
-// An expired trial counts as suspended until a super admin activates the tenant.
-func (t Tenant) AccessError(now time.Time) error {
+// An expired trial keeps access: billing downgrades the tenant to the free plan (data kept, paid
+// features locked), so the trial end never locks a company out. ErrTrialExpired is kept for callers
+// that still map it.
+func (t Tenant) AccessError(_ time.Time) error {
 	switch t.Status {
-	case StatusActive:
-		return nil
-	case StatusTrial:
-		if t.TrialEndsAt != nil && now.After(*t.TrialEndsAt) {
-			return ErrTrialExpired
-		}
+	case StatusActive, StatusTrial:
 		return nil
 	case StatusSuspended:
 		return ErrSuspended
@@ -198,16 +195,27 @@ func FormatWeekdays(days []int) string {
 	return strings.Join(parts, ",")
 }
 
-// Plan is a subscription plan, assigned manually by a super admin.
+// Plan kinds. A plan without a kind (older rows) is custom: assigned by an admin, never sold in the portal.
+const (
+	PlanFree       = "free"
+	PlanSelfServe  = "self_serve"
+	PlanEnterprise = "enterprise"
+	PlanCustom     = "custom"
+)
+
+// Plan is a subscription plan: the self-serve catalog (Gratis to Pro), Enterprise, or a custom plan.
 type Plan struct {
-	ID           string
-	Code         string
-	Name         string
-	Description  string
-	MaxEmployees int
-	Features     string // JSON array of feature flags
-	IsActive     bool
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	DeletedAt    *time.Time
+	ID                  string
+	Code                string
+	Name                string
+	Description         string
+	MaxEmployees        int
+	Features            string // JSON array of feature flags
+	IsActive            bool
+	Kind                string // free | self_serve | enterprise | custom ("" = custom)
+	SortOrder           int
+	SelfieRetentionDays int
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	DeletedAt           *time.Time
 }

@@ -1,6 +1,7 @@
 -- =====================================================================================
 -- DEV-ONLY demo data for the HR SaaS API. Never run against staging/production.
--- Run once on a freshly migrated, empty database (all 55 migrations applied):
+-- Run once on a freshly migrated, empty database, after seeding the plan catalog:
+--   make migrate-up && make seed-plans
 --   psql -U postgres -d hr -f db/seed/seed_dev.sql
 --
 -- Demo logins (passwords are bcrypt-hashed below):
@@ -25,19 +26,18 @@ INSERT INTO platform_user (id, email, password_hash, full_name, role, status, cr
 ('00000000-0000-4000-8000-000000000001', 'superadmin@hr.local', '$2a$10$NhgJEjBFYx.swpETNKHCYe3qWRULbMEkl8naNOtVbtawsvgNR7jhC', 'Platform Super Admin', 'super_admin', 'active', now(), now()),
 ('00000000-0000-4000-8000-000000000002', 'finance@hr.local',    '$2a$10$NhgJEjBFYx.swpETNKHCYe3qWRULbMEkl8naNOtVbtawsvgNR7jhC', 'Fina Finance',         'finance',     'active', now(), now());
 
-INSERT INTO plan (id, code, name, description, max_employees, features, is_active, created_at, updated_at) VALUES
-('00000000-0000-4000-8000-000000000101', 'STARTER',  'Starter',  'Small teams',       25,  '["attendance","roster"]',                       true, now(), now()),
-('00000000-0000-4000-8000-000000000102', 'BUSINESS', 'Business', 'Growing companies', 200, '["attendance","roster","import","documents"]', true, now(), now());
+-- Plans and list prices come from `server billing seed-plans` (GRATIS, STARTER, BASIC, GROWTH, PRO, ENTERPRISE).
+-- ACME is an Enterprise contract customer (7a110000-...-000000000006); GLOBEX is on its 30-day trial.
 
 -- ---------- Tenants ----------
 INSERT INTO tenant (id, code, name, legal_name, email, phone, address, industry, status, status_reason, plan_id, max_employees,
                     trial_ends_at, activated_at, created_at, updated_at) VALUES
 ('10000000-0000-4000-8000-000000000001', 'ACME', 'PT Acme Indonesia', 'PT Acme Indonesia Tbk', 'admin@acme.test', '+62215550100',
- 'Jl. Jend. Sudirman Kav. 52, Jakarta Pusat', 'Retail', 'active', 'Seed: paid customer', '00000000-0000-4000-8000-000000000102', 200,
+ 'Jl. Jend. Sudirman Kav. 52, Jakarta Pusat', 'Retail', 'active', 'Seed: paid customer', '7a110000-0000-4000-8000-000000000006', 200,
  NULL, now(), now() - interval '60 days', now()),
 ('10000000-0000-4000-8000-000000000002', 'GLOBEX', 'Globex Coffee', 'Globex Coffee', 'owner@globex.test', '+62215550200',
- 'Jl. Braga 12, Bandung', 'Food & Beverage', 'trial', NULL, '00000000-0000-4000-8000-000000000101', 25,
- now() + interval '10 days', NULL, now() - interval '4 days', now());
+ 'Jl. Braga 12, Bandung', 'Food & Beverage', 'trial', NULL, NULL, 100,
+ now() + interval '26 days', NULL, now() - interval '4 days', now());
 
 INSERT INTO tenant_setting (id, tenant_id, timezone, locale, working_days, late_grace_minutes, early_leave_grace_minutes,
                             max_accuracy_meters, low_accuracy_action, mock_location_action, device_binding_enabled, approver_mode,
@@ -380,25 +380,24 @@ INSERT INTO statutory_ter_rate (id, tenant_id, category, effective_from, sort_or
 ('7e000000-0000-4000-8000-000000000012', '10000000-0000-4000-8000-000000000001', 'C', '2026-01-01', 2, 15000001, NULL, 4, true, now(), now());
 
 -- ---------- Billing (SaaS invoices; FAKE amounts and bank details) ----------
--- Price book: STARTER 500.000/month (10 employees included, 25.000 per extra), BUSINESS 2.000.000/month
--- (25 included, 15.000 per extra). ACME is on BUSINESS, billed monthly with 11% VAT on: INV-2026-000001 (November)
+-- Prices are the catalog's (`server billing seed-plans`). ACME is on an Enterprise contract at 2.000.000/month, billed monthly
+-- with 11% VAT on: INV-2026-000001 (November)
 -- is paid, INV-2026-000002 (December) is issued and due on 2026-12-15, so it turns overdue tomorrow in the seed week.
--- GLOBEX has no subscription (still on trial), so generate-all skips it.
+-- GLOBEX is on trial (no next invoice date), so generate-all skips it.
 INSERT INTO billing_setting (id, seller_name, seller_address, seller_tax_id, bank_name, bank_account_number, bank_account_holder,
                              payment_instructions, tax_enabled, tax_percent, due_days, invoice_prefix, created_at, updated_at) VALUES
 ('b1000000-0000-4000-8000-000000000001', 'PT siHR Teknologi Indonesia', 'Gedung Demo Lt. 5, Jl. Contoh No. 1, Jakarta Selatan', '00.000.000.0-000.000',
  'Bank Demo', '000-000-0000', 'PT siHR Teknologi Indonesia', 'Transfer the total to the account above and quote the invoice number as the reference.',
  true, 11, 14, 'INV', now(), now());
 
-INSERT INTO plan_price (id, plan_id, currency, monthly_price, annual_price, per_employee_price, included_employees, effective_from, note, created_by, created_at, updated_at) VALUES
-('b2000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000101', 'IDR',  500000,  5000000, 25000, 10, '2026-01-01', 'Seed: 2026 list price', '00000000-0000-4000-8000-000000000002', now(), now()),
-('b2000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000102', 'IDR', 2000000, 20000000, 15000, 25, '2026-01-01', 'Seed: 2026 list price', '00000000-0000-4000-8000-000000000002', now(), now()),
-('b2000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000102', 'IDR', 2200000, 22000000, 15000, 25, '2027-01-01', 'Seed: 2027 price (future version)', '00000000-0000-4000-8000-000000000002', now(), now());
-
 INSERT INTO tenant_subscription (id, tenant_id, plan_id, billing_cycle, start_date, next_invoice_date, status, custom_monthly_price,
-                                 discount_percent, discount_reason, trial_ends_at, created_at, updated_at) VALUES
-('b3000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000102', 'monthly',
- '2026-11-01', '2027-01-01', 'active', NULL, 0, NULL, NULL, now(), now());
+                                 discount_percent, discount_reason, trial_ends_at, period_start, period_end, contract_number,
+                                 contract_start, contract_end, contract_terms, contract_max_employees, created_at, updated_at) VALUES
+('b3000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '7a110000-0000-4000-8000-000000000006', 'monthly',
+ '2026-11-01', '2027-01-01', 'enterprise', 2000000, 0, NULL, NULL, '2026-11-01', '2027-10-31', 'SIHR-ENT-2026-001',
+ '2026-11-01', '2027-10-31', 'Seed: 12-month contract, invoiced monthly, net 14', 200, now(), now()),
+('b3000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000002', NULL, 'monthly',
+ '2026-11-26', NULL, 'trial', NULL, 0, NULL, (now() + interval '26 days')::date, NULL, NULL, NULL, NULL, NULL, NULL, 0, now(), now());
 
 INSERT INTO invoice (id, number, tenant_id, subscription_id, source, status, period_start, period_end, issue_date, due_date, currency,
                      subtotal, tax_percent, tax_amount, total, amount_paid, paid_at, notes, company_name, company_code, company_address,
@@ -413,8 +412,8 @@ INSERT INTO invoice (id, number, tenant_id, subscription_id, source, status, per
  '2026-12-01 08:30+07', '2026-12-01 09:00+07');
 
 INSERT INTO invoice_line (id, invoice_id, tenant_id, position, kind, description, quantity, unit_price, amount, created_at, updated_at) VALUES
-('b5000000-0000-4000-8000-000000000001', 'b4000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Business plan - monthly (2026-11-01 to 2026-11-30)', 1, 2000000, 2000000, now(), now()),
-('b5000000-0000-4000-8000-000000000002', 'b4000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Business plan - monthly (2026-12-01 to 2026-12-31)', 1, 2000000, 2000000, now(), now());
+('b5000000-0000-4000-8000-000000000001', 'b4000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Enterprise contract - monthly (2026-11-01 to 2026-11-30)', 1, 2000000, 2000000, now(), now()),
+('b5000000-0000-4000-8000-000000000002', 'b4000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 1, 'plan', 'Enterprise contract - monthly (2026-12-01 to 2026-12-31)', 1, 2000000, 2000000, now(), now());
 
 INSERT INTO invoice_payment (id, invoice_id, tenant_id, amount, paid_at, method, reference, note, recorded_by, created_at, updated_at) VALUES
 ('b6000000-0000-4000-8000-000000000001', 'b4000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 2220000, '2026-11-10 10:00+07', 'bank_transfer',

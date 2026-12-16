@@ -2,9 +2,12 @@
 // manual payment confirmation, invoice PDFs and the Merchant Portal's read-only view of its own plan,
 // usage and invoices.
 //
-// There is no online payment: a platform admin confirms a bank transfer by recording a payment.
-// There is no automatic suspension and no dunning email: an overdue invoice only marks the
-// subscription past_due; suspending a tenant stays a manual action of tenant management.
+// Self-serve plans (Gratis to Pro) are bought in the Merchant Portal and paid by DOKU Virtual Account;
+// the payment notification marks the invoice paid and starts or extends the subscription. Enterprise is
+// contract billing: a platform admin issues invoices and marks them paid. A platform admin can also
+// confirm any payment manually. New tenants get a trial with every feature; when it ends (or a paid
+// period lapses past the grace days) the tenant falls back to the free plan with its data kept.
+// There is no automatic suspension: suspending a tenant stays a manual action of tenant management.
 package billing
 
 import (
@@ -32,6 +35,10 @@ const (
 	SubActive    = "active"
 	SubPastDue   = "past_due"
 	SubCancelled = "cancelled"
+	// SubFree is the free plan (after a trial or a lapsed paid plan): data kept, paid features locked.
+	SubFree = "free"
+	// SubEnterprise is contract billing: invoices are issued and marked paid by a platform admin.
+	SubEnterprise = "enterprise"
 )
 
 // Invoice statuses. Overdue is not a status: it is issued + unpaid balance + past the due date.
@@ -40,6 +47,15 @@ const (
 	StatusIssued = "issued"
 	StatusPaid   = "paid"
 	StatusVoid   = "void"
+	// StatusExpired is an unpaid checkout invoice whose payment window (virtual account) closed.
+	StatusExpired = "expired"
+)
+
+// Invoice purposes (what a self-serve or contract invoice pays for). Older and manual invoices have none.
+const (
+	PurposeCheckout = "checkout" // a plan purchase or renewal, applied when paid
+	PurposeOverage  = "overage"  // employees above the plan's included number, billed monthly in arrears
+	PurposeContract = "contract" // an Enterprise contract invoice
 )
 
 // Invoice sources.
@@ -61,6 +77,8 @@ const (
 	MethodBankTransfer = "bank_transfer"
 	MethodCash         = "cash"
 	MethodOther        = "other"
+	// MethodVirtualAccount is a payment confirmed by the gateway's notification.
+	MethodVirtualAccount = "virtual_account"
 )
 
 // Defaults of the platform billing settings.
@@ -100,9 +118,19 @@ type Subscription struct {
 	DiscountPercent    float64
 	DiscountReason     string
 	TrialEndsAt        civil.Date
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	DeletedAt          *time.Time
+	// PeriodStart..PeriodEnd is the period already paid for (self-serve) or the contract period.
+	PeriodStart civil.Date
+	PeriodEnd   civil.Date
+	// OverageBilledThrough is the last day whose overage has been invoiced.
+	OverageBilledThrough civil.Date
+	ContractNumber       string
+	ContractStart        civil.Date
+	ContractEnd          civil.Date
+	ContractTerms        string
+	ContractMaxEmployees int
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	DeletedAt            *time.Time
 }
 
 // Invoice is an invoice row.
@@ -132,10 +160,17 @@ type Invoice struct {
 	IssuedBy       string
 	VoidedAt       *time.Time
 	VoidReason     string
-	CreatedBy      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	DeletedAt      *time.Time
+	// Purpose is checkout | overage | contract ("" for older and manual invoices).
+	Purpose string
+	// PlanID / BillingCycle are what a checkout invoice buys.
+	PlanID       string
+	BillingCycle string
+	// ExpiresAt closes the payment window of a checkout invoice.
+	ExpiresAt *time.Time
+	CreatedBy string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	DeletedAt *time.Time
 }
 
 // Balance is what is still owed (never negative).
@@ -218,11 +253,15 @@ func DefaultSetting() Setting {
 // ---- status machine ----
 
 // invoiceMoves lists the allowed status changes. paid -> issued happens only by reversing a payment,
-// issued -> paid only by recording one; void is final and reachable from draft and issued only.
+// issued -> paid only by recording one; void is final and reachable from draft and issued only;
+// issued -> expired when an unpaid checkout invoice's virtual account expires (final as well: a new
+// checkout makes a new invoice).
 var invoiceMoves = map[string][]string{
 	StatusDraft:  {StatusIssued, StatusVoid},
-	StatusIssued: {StatusPaid, StatusVoid},
+	StatusIssued: {StatusPaid, StatusVoid, StatusExpired},
 	StatusPaid:   {StatusIssued},
+	// A virtual account paid after its checkout invoice expired: the money is in, so it is honoured.
+	StatusExpired: {StatusPaid},
 }
 
 // CanMove reports whether an invoice may change status from one value to another.

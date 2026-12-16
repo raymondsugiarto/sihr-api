@@ -65,7 +65,7 @@ func TestLifecycle(t *testing.T) {
 	}{
 		{Tenant{Status: StatusActive}, nil},
 		{Tenant{Status: StatusTrial, TrialEndsAt: &future}, nil},
-		{Tenant{Status: StatusTrial, TrialEndsAt: &past}, ErrTrialExpired},
+		{Tenant{Status: StatusTrial, TrialEndsAt: &past}, nil}, // expired trial keeps access: billing downgrades it to Gratis
 		{Tenant{Status: StatusSuspended}, ErrSuspended},
 		{Tenant{Status: StatusTerminated}, ErrTerminated},
 	} {

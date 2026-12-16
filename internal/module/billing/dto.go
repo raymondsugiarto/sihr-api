@@ -108,7 +108,7 @@ type SetSubscriptionInput struct {
 	BillingCycle       string     `json:"billingCycle"       validate:"required,oneof=monthly annual"`
 	StartDate          civil.Date `json:"startDate"          validate:"required"`
 	NextInvoiceDate    civil.Date `json:"nextInvoiceDate"`
-	Status             string     `json:"status"             validate:"required,oneof=trial active past_due cancelled"`
+	Status             string     `json:"status"             validate:"required,oneof=trial active past_due cancelled free enterprise"`
 	CustomMonthlyPrice *int64     `json:"customMonthlyPrice" validate:"omitempty,min=0,max=1000000000000"`
 	DiscountPercent    float64    `json:"discountPercent"    validate:"min=0,max=100"`
 	DiscountReason     string     `json:"discountReason"     validate:"max=255"`
@@ -118,28 +118,36 @@ type SetSubscriptionInput struct {
 // ListSubscriptionsInput is GET /platform/billing/subscriptions.
 type ListSubscriptionsInput struct {
 	pagination.Input
-	Status string `query:"status" validate:"omitempty,oneof=trial active past_due cancelled"`
+	Status string `query:"status" validate:"omitempty,oneof=trial active past_due cancelled free enterprise"`
 }
 
 // SubscriptionOutput is a tenant's subscription.
 type SubscriptionOutput struct {
-	ID                 string     `json:"id"`
-	TenantID           string     `json:"tenantId"`
-	TenantCode         string     `json:"tenantCode"`
-	TenantName         string     `json:"tenantName"`
-	PlanID             string     `json:"planId"`
-	PlanCode           string     `json:"planCode"`
-	PlanName           string     `json:"planName"`
-	BillingCycle       string     `json:"billingCycle"`
-	StartDate          civil.Date `json:"startDate"`
-	NextInvoiceDate    civil.Date `json:"nextInvoiceDate"`
-	Status             string     `json:"status"`
-	CustomMonthlyPrice *int64     `json:"customMonthlyPrice"`
-	DiscountPercent    float64    `json:"discountPercent"`
-	DiscountReason     string     `json:"discountReason"`
-	TrialEndsAt        civil.Date `json:"trialEndsAt"`
-	CreatedAt          time.Time  `json:"createdAt"`
-	UpdatedAt          time.Time  `json:"updatedAt"`
+	ID                   string     `json:"id"`
+	TenantID             string     `json:"tenantId"`
+	TenantCode           string     `json:"tenantCode"`
+	TenantName           string     `json:"tenantName"`
+	PlanID               string     `json:"planId"`
+	PlanCode             string     `json:"planCode"`
+	PlanName             string     `json:"planName"`
+	BillingCycle         string     `json:"billingCycle"`
+	StartDate            civil.Date `json:"startDate"`
+	NextInvoiceDate      civil.Date `json:"nextInvoiceDate"`
+	Status               string     `json:"status"`
+	CustomMonthlyPrice   *int64     `json:"customMonthlyPrice"`
+	DiscountPercent      float64    `json:"discountPercent"`
+	DiscountReason       string     `json:"discountReason"`
+	TrialEndsAt          civil.Date `json:"trialEndsAt"`
+	PeriodStart          civil.Date `json:"periodStart"`
+	PeriodEnd            civil.Date `json:"periodEnd"`
+	OverageBilledThrough civil.Date `json:"overageBilledThrough"`
+	ContractNumber       string     `json:"contractNumber"`
+	ContractStart        civil.Date `json:"contractStart"`
+	ContractEnd          civil.Date `json:"contractEnd"`
+	ContractTerms        string     `json:"contractTerms"`
+	ContractMaxEmployees int        `json:"contractMaxEmployees"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	UpdatedAt            time.Time  `json:"updatedAt"`
 }
 
 // MarkPastDueOutput is POST /platform/billing/subscriptions/mark-past-due.
@@ -242,7 +250,7 @@ type ReversePaymentInput struct {
 type ListInvoicesInput struct {
 	pagination.Input
 	TenantID string `query:"tenantId" validate:"omitempty,uuid"`
-	Status   string `query:"status"   validate:"omitempty,oneof=draft issued paid void overdue"`
+	Status   string `query:"status"   validate:"omitempty,oneof=draft issued paid void overdue expired"`
 	From     string `query:"from"     validate:"omitempty,date"`
 	To       string `query:"to"       validate:"omitempty,date"`
 	Search   string `query:"search"   validate:"omitempty,max=100"`
@@ -251,7 +259,7 @@ type ListInvoicesInput struct {
 // ExportInvoicesInput is GET /platform/billing/invoices/export: the same filters, no paging.
 type ExportInvoicesInput struct {
 	TenantID string `query:"tenantId" validate:"omitempty,uuid"`
-	Status   string `query:"status"   validate:"omitempty,oneof=draft issued paid void overdue"`
+	Status   string `query:"status"   validate:"omitempty,oneof=draft issued paid void overdue expired"`
 	From     string `query:"from"     validate:"omitempty,date"`
 	To       string `query:"to"       validate:"omitempty,date"`
 	Search   string `query:"search"   validate:"omitempty,max=100"`
@@ -288,14 +296,24 @@ type PaymentOutput struct {
 // InvoiceOutput is an invoice. lines and payments are present on detail responses only (empty arrays
 // on list rows). overdue is computed (issued, unpaid balance, past due date).
 type InvoiceOutput struct {
-	ID             string              `json:"id"`
-	Number         string              `json:"number"`
-	TenantID       string              `json:"tenantId"`
-	CompanyCode    string              `json:"companyCode"`
-	CompanyName    string              `json:"companyName"`
-	CompanyAddress string              `json:"companyAddress"`
-	Source         string              `json:"source"`
-	Status         string              `json:"status"`
+	ID             string `json:"id"`
+	Number         string `json:"number"`
+	TenantID       string `json:"tenantId"`
+	CompanyCode    string `json:"companyCode"`
+	CompanyName    string `json:"companyName"`
+	CompanyAddress string `json:"companyAddress"`
+	Source         string `json:"source"`
+	Status         string `json:"status"`
+	// PaymentStatus is unpaid | paid | expired | void | draft (issued = unpaid).
+	PaymentStatus string `json:"paymentStatus"`
+	IsPaid        bool   `json:"isPaid"`
+	// Purpose is checkout | overage | contract ("" for manual and older invoices).
+	Purpose      string     `json:"purpose"`
+	PlanID       string     `json:"planId"`
+	BillingCycle string     `json:"billingCycle"`
+	ExpiresAt    *time.Time `json:"expiresAt"`
+	// VirtualAccount is the open virtual account of an unpaid self-serve invoice (detail responses only).
+	VirtualAccount *VAPaymentOutput    `json:"virtualAccount"`
 	Overdue        bool                `json:"overdue"`
 	PeriodStart    civil.Date          `json:"periodStart"`
 	PeriodEnd      civil.Date          `json:"periodEnd"`
@@ -322,7 +340,8 @@ type InvoiceOutput struct {
 
 func toInvoiceOutput(i Invoice, today civil.Date) InvoiceOutput {
 	return InvoiceOutput{ID: i.ID, Number: i.Number, TenantID: i.TenantID, CompanyCode: i.CompanyCode, CompanyName: i.CompanyName,
-		CompanyAddress: i.CompanyAddress, Source: i.Source, Status: i.Status, Overdue: i.Overdue(today), PeriodStart: i.PeriodStart,
+		CompanyAddress: i.CompanyAddress, Source: i.Source, Status: i.Status, PaymentStatus: PaymentStatus(i), IsPaid: i.Status == StatusPaid,
+		Purpose: i.Purpose, PlanID: i.PlanID, BillingCycle: i.BillingCycle, ExpiresAt: utcPtr(i.ExpiresAt), Overdue: i.Overdue(today), PeriodStart: i.PeriodStart,
 		PeriodEnd: i.PeriodEnd, IssueDate: i.IssueDate, DueDate: i.DueDate, Currency: i.Currency, Subtotal: i.Subtotal, TaxPercent: i.TaxPercent,
 		TaxAmount: i.TaxAmount, Total: i.Total, AmountPaid: i.AmountPaid, Balance: i.Balance(), PaidAt: utcPtr(i.PaidAt), Notes: i.Notes,
 		IssuedAt: utcPtr(i.IssuedAt), VoidedAt: utcPtr(i.VoidedAt), VoidReason: i.VoidReason, Lines: []InvoiceLineOutput{}, Payments: []PaymentOutput{},
@@ -406,6 +425,15 @@ type PlanOutput struct {
 	StartDate         civil.Date `json:"startDate"`
 	NextInvoiceDate   civil.Date `json:"nextInvoiceDate"`
 	TrialEndsAt       civil.Date `json:"trialEndsAt"`
+	// Kind is free | self_serve | enterprise | custom ("" on trial).
+	Kind                string     `json:"kind"`
+	PeriodStart         civil.Date `json:"periodStart"`
+	PeriodEnd           civil.Date `json:"periodEnd"`
+	SelfieRetentionDays int        `json:"selfieRetentionDays"`
+	ContractNumber      string     `json:"contractNumber"`
+	ContractEnd         civil.Date `json:"contractEnd"`
+	// OnlinePayment is true when plans can be bought by virtual account.
+	OnlinePayment bool `json:"onlinePayment"`
 }
 
 // UsageOutput is GET /billing/usage: employees against what the plan includes and allows.
@@ -418,12 +446,16 @@ type UsageOutput struct {
 	PerEmployeePrice  int64  `json:"perEmployeePrice"`
 	EstimatedOverage  int64  `json:"estimatedOverage"`
 	Currency          string `json:"currency"`
+	// AtLimit is true when no more employees can be added under the plan's hard cap.
+	AtLimit bool `json:"atLimit"`
+	// Suggestion is an upgrade recommendation (null when none).
+	Suggestion *SuggestionOutput `json:"suggestion"`
 }
 
 // ListMyInvoicesInput is GET /billing/invoices.
 type ListMyInvoicesInput struct {
 	pagination.Input
-	Status string `query:"status" validate:"omitempty,oneof=issued paid void overdue"`
+	Status string `query:"status" validate:"omitempty,oneof=issued paid void overdue expired"`
 }
 
 func featuresOf(raw string) []string {
@@ -435,3 +467,152 @@ func featuresOf(raw string) []string {
 }
 
 func trialDate(t time.Time) civil.Date { return civil.DateOf(t.UTC()) }
+
+// ---- self-serve (Merchant Portal) ----
+
+// CatalogOutput is GET /billing/catalog: the plans a tenant admin can choose from, priced for the
+// company's current employee count, and the banks offered for virtual-account payment.
+type CatalogOutput struct {
+	Currency      string              `json:"currency"`
+	EmployeeCount int64               `json:"employeeCount"`
+	OnlinePayment bool                `json:"onlinePayment"`
+	Plans         []CatalogPlanOutput `json:"plans"`
+	Banks         []BankOutput        `json:"banks"`
+	Suggestion    *SuggestionOutput   `json:"suggestion"`
+}
+
+// CatalogPlanOutput is one plan of the catalog. monthlyCostNow is a month at the monthly list price
+// for the current employee count (base + overage); annualMonthlyPrice is the annual price per month.
+type CatalogPlanOutput struct {
+	ID                  string   `json:"id"`
+	Code                string   `json:"code"`
+	Name                string   `json:"name"`
+	Kind                string   `json:"kind"`
+	Current             bool     `json:"current"`
+	Purchasable         bool     `json:"purchasable"`
+	Fits                bool     `json:"fits"`
+	IncludedEmployees   int      `json:"includedEmployees"`
+	MaxEmployees        int      `json:"maxEmployees"`
+	MonthlyPrice        int64    `json:"monthlyPrice"`
+	AnnualPrice         int64    `json:"annualPrice"`
+	AnnualMonthlyPrice  int64    `json:"annualMonthlyPrice"`
+	PerEmployeePrice    int64    `json:"perEmployeePrice"`
+	MonthlyCostNow      int64    `json:"monthlyCostNow"`
+	Features            []string `json:"features"`
+	SelfieRetentionDays int      `json:"selfieRetentionDays"`
+}
+
+func toCatalogPlan(o Offer, employees int64, current bool) CatalogPlanOutput {
+	out := CatalogPlanOutput{ID: o.Plan.ID, Code: o.Plan.Code, Name: o.Plan.Name, Kind: o.Plan.Kind, Current: current,
+		Purchasable: o.Plan.Kind == "self_serve" && o.HasPrice && Fits(o.Plan, employees), Fits: Fits(o.Plan, employees),
+		MaxEmployees: o.Plan.MaxEmployees, Features: featuresOf(o.Plan.Features), SelfieRetentionDays: o.Plan.SelfieRetentionDays}
+	if o.HasPrice {
+		out.IncludedEmployees, out.MonthlyPrice, out.AnnualPrice = o.Price.IncludedEmployees, o.Price.MonthlyPrice, o.Price.AnnualPrice
+		out.AnnualMonthlyPrice, out.PerEmployeePrice = o.Price.AnnualPrice/12, o.Price.PerEmployeePrice
+		out.MonthlyCostNow = MonthlyCost(o.Price, employees)
+	}
+	return out
+}
+
+// BankOutput is a virtual-account bank offered at checkout.
+type BankOutput struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+// SuggestionOutput recommends a plan. enterprise = no self-serve plan holds the employees.
+// reason: capacity (the current plan cannot hold them) | cheaper (the suggested plan costs less).
+type SuggestionOutput struct {
+	PlanID      string `json:"planId"`
+	PlanCode    string `json:"planCode"`
+	PlanName    string `json:"planName"`
+	Enterprise  bool   `json:"enterprise"`
+	Reason      string `json:"reason"`
+	CurrentCost int64  `json:"currentMonthlyCost"`
+	NewCost     int64  `json:"newMonthlyCost"`
+}
+
+func toSuggestionOutput(s Suggestion) *SuggestionOutput {
+	return &SuggestionOutput{PlanID: s.Offer.Plan.ID, PlanCode: s.Offer.Plan.Code, PlanName: s.Offer.Plan.Name, Enterprise: s.Enterprise,
+		Reason: s.Reason, CurrentCost: s.CurrentCost, NewCost: s.NewCost}
+}
+
+// CheckoutInput is POST /billing/checkout.
+type CheckoutInput struct {
+	PlanID       string `json:"planId"       validate:"required,uuid"`
+	BillingCycle string `json:"billingCycle" validate:"required,oneof=monthly annual"`
+	Bank         string `json:"bank"         validate:"required,max=30"`
+}
+
+// PayInvoiceInput is POST /billing/invoices/:id/pay.
+type PayInvoiceInput struct {
+	Bank string `json:"bank" validate:"required,max=30"`
+}
+
+// VAPaymentOutput is a virtual account to pay into.
+type VAPaymentOutput struct {
+	ID               string     `json:"id"`
+	Bank             string     `json:"bank"`
+	BankName         string     `json:"bankName"`
+	VirtualAccountNo string     `json:"virtualAccountNo"`
+	AccountName      string     `json:"accountName"`
+	Amount           int64      `json:"amount"`
+	Currency         string     `json:"currency"`
+	Status           string     `json:"status"`
+	ExpiresAt        time.Time  `json:"expiresAt"`
+	HowToPayURL      string     `json:"howToPayUrl"`
+	PaidAt           *time.Time `json:"paidAt"`
+}
+
+func toVAOutput(v VAPayment, bankName string) VAPaymentOutput {
+	return VAPaymentOutput{ID: v.ID, Bank: v.Bank, BankName: bankName, VirtualAccountNo: v.VirtualAccountNo, AccountName: v.VirtualAccountName,
+		Amount: v.Amount, Currency: Currency, Status: v.Status, ExpiresAt: v.ExpiresAt.UTC(), HowToPayURL: v.HowToPayURL, PaidAt: utcPtr(v.PaidAt)}
+}
+
+// CheckoutOutput is the issued invoice and the virtual account to pay it into.
+type CheckoutOutput struct {
+	Invoice InvoiceOutput   `json:"invoice"`
+	Payment VAPaymentOutput `json:"payment"`
+}
+
+// ---- Enterprise and manual paid marking (SaaS Admin Portal) ----
+
+// SetEnterpriseInput is PUT /platform/billing/tenants/:tenantId/enterprise: put the tenant on an
+// Enterprise contract. monthlyPrice (whole rupiah) is used when invoices are generated from the
+// subscription; nextInvoiceDate empty = invoices are created manually only.
+type SetEnterpriseInput struct {
+	ContractNumber  string     `json:"contractNumber"  validate:"required,max=50"`
+	ContractStart   civil.Date `json:"contractStart"   validate:"required"`
+	ContractEnd     civil.Date `json:"contractEnd"`
+	ContractTerms   string     `json:"contractTerms"   validate:"max=5000"`
+	MaxEmployees    int        `json:"maxEmployees"    validate:"min=0,max=1000000"`
+	MonthlyPrice    *int64     `json:"monthlyPrice"    validate:"omitempty,min=0,max=1000000000000"`
+	BillingCycle    string     `json:"billingCycle"    validate:"omitempty,oneof=monthly annual"`
+	NextInvoiceDate civil.Date `json:"nextInvoiceDate"`
+}
+
+// MarkPaidInput is POST /platform/billing/invoices/:id/mark-paid: record the whole balance as paid.
+type MarkPaidInput struct {
+	PaidDate  civil.Date `json:"paidDate"  validate:"required"`
+	Method    string     `json:"method"    validate:"omitempty,oneof=bank_transfer cash other"`
+	Reference string     `json:"reference" validate:"max=100"`
+	Note      string     `json:"note"      validate:"max=500"`
+}
+
+// UnmarkPaidInput is POST /platform/billing/invoices/:id/unmark-paid: reverse every payment of a paid invoice.
+type UnmarkPaidInput struct {
+	Reason string `json:"reason" validate:"required,min=3,max=500"`
+}
+
+// JobsOutput is what one billing sweep did (POST /platform/billing/jobs/run, `server billing run-jobs`).
+type JobsOutput struct {
+	TrialsRecorded  int      `json:"trialsRecorded"`
+	TrialsEnded     int      `json:"trialsEnded"`
+	PastDue         int      `json:"pastDue"`
+	Lapsed          int      `json:"lapsed"`
+	VAsExpired      int      `json:"virtualAccountsExpired"`
+	InvoicesExpired int      `json:"invoicesExpired"`
+	OverageInvoices int      `json:"overageInvoices"`
+	OverdueMarked   int      `json:"overdueMarked"`
+	Errors          []string `json:"errors"`
+}

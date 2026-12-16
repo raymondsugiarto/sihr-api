@@ -2,9 +2,11 @@ package billing
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/tenant"
 	"github.com/yourorg/hr-api/internal/notify"
 	"github.com/yourorg/hr-api/internal/pagination"
+	"github.com/yourorg/hr-api/internal/payment/doku"
 	"github.com/yourorg/hr-api/internal/tenancy"
 )
 
@@ -42,6 +45,47 @@ type TenantAuditor interface {
 	Record(ctx context.Context, entityType, entityID, action string, changes any) error
 }
 
+// PlanCatalog is what self-serve billing reads and writes in the tenant module: the plan catalog, the
+// tenants still on trial, and the tenant's plan and employee cap (kept in step with the subscription).
+type PlanCatalog interface {
+	Plans(ctx context.Context) ([]tenant.PlanInfo, error)
+	TrialTenants(ctx context.Context) ([]tenant.BillingInfo, error)
+	ApplyPlan(ctx context.Context, tenantID, planID string, maxEmployees int) error
+}
+
+// Gateway creates virtual accounts at the payment gateway (DOKU SNAP).
+type Gateway interface {
+	CreateVA(ctx context.Context, in doku.CreateVARequest) (doku.VirtualAccount, error)
+}
+
+// Bank is a virtual-account bank offered at checkout.
+type Bank struct {
+	Key              string // bca, mandiri, ...
+	Name             string
+	Channel          string // VIRTUAL_ACCOUNT_BCA, ...
+	PartnerServiceID string // BIN assigned by DOKU
+}
+
+// NotificationAuth verifies DOKU's calls to us: the B2B token request and the payment notification.
+type NotificationAuth struct {
+	ClientID      string
+	ClientSecret  string
+	Tokens        *doku.TokenIssuer // issues and checks the tokens we hand DOKU
+	DokuPublicKey *rsa.PublicKey    // verifies DOKU's token request
+	VerifyToken   bool              // require our token on every notification
+}
+
+// SelfServeConfig holds the self-serve rules (billing.yml).
+type SelfServeConfig struct {
+	FreePlanCode       string
+	EnterprisePlanCode string
+	GraceDays          int
+	CheckoutExpiry     time.Duration
+	OverageDueDays     int
+	Banks              []Bank
+	Notifications      NotificationAuth
+}
+
 // Deps groups the collaborators of Service.
 type Deps struct {
 	Repo     Repository
@@ -51,13 +95,21 @@ type Deps struct {
 	Audit    TenantAuditor
 	Notifier notify.Notifier // may be nil
 	Log      *slog.Logger
+
+	// Self-serve billing. Plans and Payments nil: self-serve is off (checkout, sweep and trial hook do nothing).
+	Plans     PlanCatalog
+	Payments  PaymentStore
+	Gateway   Gateway // nil: virtual-account payment is not configured (checkout answers 503)
+	SelfServe SelfServeConfig
 }
 
 // Service holds the billing rules for both portals.
 type Service struct {
 	Deps
-	now func() time.Time
-	loc *time.Location
+	now  func() time.Time
+	loc  *time.Location
+	gate sync.Map // tenant id -> gateEntry (short-lived feature cache)
+	rand func(n int) (string, error)
 }
 
 // NewService builds the service. "Today" is the date in Asia/Jakarta, the platform's business time zone.
@@ -69,7 +121,7 @@ func NewService(d Deps) *Service {
 	if err != nil {
 		loc = time.FixedZone("WIB", 7*3600)
 	}
-	return &Service{Deps: d, now: time.Now, loc: loc}
+	return &Service{Deps: d, now: time.Now, loc: loc, rand: randomDigits}
 }
 
 // WithClock overrides the clock (tests).
@@ -349,13 +401,17 @@ func (s *Service) priceOutput(ctx context.Context, p PlanPrice) PlanPriceOutput 
 func subSnap(sub Subscription) map[string]any {
 	return map[string]any{"planId": sub.PlanID, "billingCycle": sub.BillingCycle, "startDate": sub.StartDate.String(),
 		"nextInvoiceDate": sub.NextInvoiceDate.String(), "status": sub.Status, "customMonthlyPrice": sub.CustomMonthlyPrice,
-		"discountPercent": sub.DiscountPercent, "discountReason": sub.DiscountReason, "trialEndsAt": sub.TrialEndsAt.String()}
+		"discountPercent": sub.DiscountPercent, "discountReason": sub.DiscountReason, "trialEndsAt": sub.TrialEndsAt.String(),
+		"periodStart": sub.PeriodStart.String(), "periodEnd": sub.PeriodEnd.String(), "contractNumber": sub.ContractNumber,
+		"contractStart": sub.ContractStart.String(), "contractEnd": sub.ContractEnd.String(), "contractMaxEmployees": sub.ContractMaxEmployees}
 }
 
 func (s *Service) subOutput(ctx context.Context, sub Subscription) SubscriptionOutput {
 	o := SubscriptionOutput{ID: sub.ID, TenantID: sub.TenantID, PlanID: sub.PlanID, BillingCycle: sub.BillingCycle, StartDate: sub.StartDate,
 		NextInvoiceDate: sub.NextInvoiceDate, Status: sub.Status, CustomMonthlyPrice: sub.CustomMonthlyPrice, DiscountPercent: sub.DiscountPercent,
-		DiscountReason: sub.DiscountReason, TrialEndsAt: sub.TrialEndsAt, CreatedAt: sub.CreatedAt.UTC(), UpdatedAt: sub.UpdatedAt.UTC()}
+		DiscountReason: sub.DiscountReason, TrialEndsAt: sub.TrialEndsAt, PeriodStart: sub.PeriodStart, PeriodEnd: sub.PeriodEnd,
+		OverageBilledThrough: sub.OverageBilledThrough, ContractNumber: sub.ContractNumber, ContractStart: sub.ContractStart, ContractEnd: sub.ContractEnd,
+		ContractTerms: sub.ContractTerms, ContractMaxEmployees: sub.ContractMaxEmployees, CreatedAt: sub.CreatedAt.UTC(), UpdatedAt: sub.UpdatedAt.UTC()}
 	if t, err := s.Tenants.Billing(ctx, sub.TenantID); err == nil {
 		o.TenantCode, o.TenantName = t.Code, t.Name
 	}
@@ -457,6 +513,10 @@ func (s *Service) MarkPastDue(ctx context.Context, dryRun bool) (MarkPastDueOutp
 	if _, err := s.staff(ctx); err != nil {
 		return MarkPastDueOutput{}, err
 	}
+	return s.markPastDue(ctx, dryRun)
+}
+
+func (s *Service) markPastDue(ctx context.Context, dryRun bool) (MarkPastDueOutput, error) {
 	ids, err := s.Repo.OverdueTenantIDs(ctx, s.today())
 	if err != nil {
 		return MarkPastDueOutput{}, err
@@ -499,6 +559,9 @@ func (s *Service) clearPastDue(ctx context.Context, tenantID string) error {
 	}
 	if err != nil || sub.Status != SubPastDue {
 		return err
+	}
+	if !sub.PeriodEnd.IsZero() && sub.PeriodEnd.Before(s.today()) {
+		return nil // a self-serve period that ended stays past_due until it is renewed
 	}
 	over, err := s.Repo.HasOverdue(ctx, tenantID, s.today())
 	if err != nil || over {

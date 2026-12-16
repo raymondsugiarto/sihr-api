@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/yourorg/hr-api/internal/apperror"
 	"github.com/yourorg/hr-api/internal/database"
@@ -41,11 +42,15 @@ func (s *Service) MyPlan(ctx context.Context) (PlanOutput, error) {
 	if err != nil {
 		return PlanOutput{}, err
 	}
+	if _, err := s.settle(ctx, p.TenantID); err != nil {
+		return PlanOutput{}, err
+	}
 	t, err := s.Tenants.Billing(ctx, p.TenantID)
 	if err != nil {
 		return PlanOutput{}, notFound(err, "company")
 	}
-	out := PlanOutput{Features: []string{}, TenantStatus: string(t.Status), Currency: Currency, MaxEmployees: t.MaxEmployees}
+	out := PlanOutput{Features: []string{}, TenantStatus: string(t.Status), Currency: Currency, MaxEmployees: t.MaxEmployees,
+		OnlinePayment: s.selfServe() && s.Gateway != nil}
 	if t.TrialEndsAt != nil {
 		out.TrialEndsAt = trialDate(*t.TrialEndsAt)
 	}
@@ -54,6 +59,10 @@ func (s *Service) MyPlan(ctx context.Context) (PlanOutput, error) {
 	case err == nil:
 		out.Subscribed, out.PlanID, out.BillingCycle, out.Status = true, sub.PlanID, sub.BillingCycle, sub.Status
 		out.DiscountPercent, out.StartDate, out.NextInvoiceDate = sub.DiscountPercent, sub.StartDate, sub.NextInvoiceDate
+		out.PeriodStart, out.PeriodEnd, out.ContractNumber, out.ContractEnd = sub.PeriodStart, sub.PeriodEnd, sub.ContractNumber, sub.ContractEnd
+		if sub.Status == SubTrial {
+			out.Features = slices.Clone(AllFeatures)
+		}
 		if !sub.TrialEndsAt.IsZero() {
 			out.TrialEndsAt = sub.TrialEndsAt
 		}
@@ -69,6 +78,7 @@ func (s *Service) MyPlan(ctx context.Context) (PlanOutput, error) {
 	}
 	if plan, err := s.Tenants.PlanByID(ctx, out.PlanID); err == nil {
 		out.PlanCode, out.PlanName, out.Features = plan.Code, plan.Name, featuresOf(plan.Features)
+		out.Kind, out.SelfieRetentionDays = plan.Kind, plan.SelfieRetentionDays
 		if out.MaxEmployees == 0 {
 			out.MaxEmployees = plan.MaxEmployees
 		}
@@ -90,6 +100,9 @@ func (s *Service) MyUsage(ctx context.Context) (UsageOutput, error) {
 	if err != nil {
 		return UsageOutput{}, err
 	}
+	if _, err := s.settle(ctx, p.TenantID); err != nil {
+		return UsageOutput{}, err
+	}
 	t, err := s.Tenants.Billing(ctx, p.TenantID)
 	if err != nil {
 		return UsageOutput{}, notFound(err, "company")
@@ -101,6 +114,17 @@ func (s *Service) MyUsage(ctx context.Context) (UsageOutput, error) {
 	out := UsageOutput{EmployeeCount: n, MaxEmployees: t.MaxEmployees, Currency: Currency}
 	if t.MaxEmployees > 0 {
 		out.RemainingSlots = max(0, int64(t.MaxEmployees)-n)
+		out.AtLimit = n >= int64(t.MaxEmployees)
+	}
+	if s.selfServe() {
+		offers, err := s.offers(ctx)
+		if err != nil {
+			return UsageOutput{}, err
+		}
+		cur, _ := s.currentOffer(ctx, p.TenantID, offers)
+		if sg, ok := SuggestUpgrade(cur, offers, n); ok {
+			out.Suggestion = toSuggestionOutput(sg)
+		}
 	}
 	sub, err := s.Repo.MySubscription(ctx)
 	if errors.Is(err, database.ErrNotFound) {
@@ -166,7 +190,9 @@ func (s *Service) MyInvoice(ctx context.Context, id string) (InvoiceOutput, erro
 	if err := s.myAudit(ctx, id, "detail"); err != nil {
 		return InvoiceOutput{}, err
 	}
-	return s.assemble(inv, lines, pays, false), nil
+	out := s.assemble(inv, lines, pays, false)
+	out.VirtualAccount = s.openVAOutput(ctx, inv)
+	return out, nil
 }
 
 // MyInvoicePDF renders one of the tenant's invoices as a PDF (audited as tenant_read).

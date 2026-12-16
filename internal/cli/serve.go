@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gorm.io/gorm"
@@ -34,6 +37,7 @@ import (
 	"github.com/yourorg/hr-api/internal/module/roster"
 	"github.com/yourorg/hr-api/internal/module/tenant"
 	"github.com/yourorg/hr-api/internal/notify"
+	"github.com/yourorg/hr-api/internal/payment/doku"
 	"github.com/yourorg/hr-api/internal/ratelimit"
 	"github.com/yourorg/hr-api/internal/storage"
 	"github.com/yourorg/hr-api/internal/tenancy"
@@ -54,6 +58,7 @@ func newServeCmd() *cobra.Command {
 type Modules struct {
 	Handlers []app.Module
 	Platform *platform.Service
+	Billing  *billing.Service
 }
 
 // Build wires repositories, services and handlers (manual DI: explicit and greppable).
@@ -93,13 +98,24 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 	tenants := tenant.NewDirectory(tenantRepo, cfg.Tenant)
 	authSvc := auth.NewService(auth.NewGormRepository(db), tenants, refresh, merchantIssuer, notifier, auditSvc,
 		auth.Limiters{PerIP: perIP, PerAccount: perAccount, Forgot: signupLimit}, cfg.Auth)
-	tenantSvc := tenant.NewService(tenantRepo, tx, authSvc, auditSvc, platformSvc, cfg.Tenant)
+	// Billing reads only a tenant's identity, plan and employee COUNT (tenant.Directory), writes the
+	// platform audit trail in the same transaction as every change, and notifies tenant admins. It is
+	// built before the merchant auth middleware, which gates paid modules by the tenant's plan.
+	selfServe, gateway, err := newSelfServe(cfg, log)
+	if err != nil {
+		return nil, err
+	}
+	billingSvc := billing.NewService(billing.Deps{
+		Repo: billing.NewGormRepository(db), Tx: tx, Tenants: tenants, Platform: platformSvc, Audit: auditSvc, Notifier: notifier, Log: log,
+		Plans: tenants, Payments: billing.NewGormPaymentStore(db), Gateway: gateway, SelfServe: selfServe,
+	})
+	tenantSvc := tenant.NewService(tenantRepo, tx, authSvc, auditSvc, platformSvc, cfg.Tenant).WithTrialStarter(billingSvc)
 
 	var checker authn.SessionChecker
 	if cfg.Tenant.SessionCheck {
 		checker = authSvc
 	}
-	merchantAuth := authn.Authenticate(merchantIssuer, checker)
+	merchantAuth := authn.Authenticate(merchantIssuer, checker, billing.FeatureGuard(billingSvc))
 	platformAuth := authn.Authenticate(platformIssuer, platformSvc)
 
 	depts, positions, locations := organization.NewGormRepositories(db)
@@ -151,14 +167,9 @@ func Build(cfg config.Config, log *slog.Logger, db *gorm.DB) (*Modules, error) {
 		Company: tenantSvc, Org: empSvc, Notifier: notifier, Log: log,
 	})
 
-	// Billing reads only a tenant's identity, plan and employee COUNT (tenant.Directory), writes the
-	// platform audit trail in the same transaction as every change, and notifies tenant admins.
-	billingSvc := billing.NewService(billing.Deps{
-		Repo: billing.NewGormRepository(db), Tx: tx, Tenants: tenants, Platform: platformSvc, Audit: auditSvc, Notifier: notifier, Log: log,
-	})
-
 	return &Modules{
 		Platform: platformSvc,
+		Billing:  billingSvc,
 		Handlers: []app.Module{
 			tenant.NewHandler(tenantSvc, merchantAuth, platformAuth, ratelimit.ByIP(signupLimit, "signup")),
 			auth.NewHandler(authSvc, merchantAuth),
@@ -239,6 +250,17 @@ func serve(ctx context.Context) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Listen() }()
 
+	// The billing sweep runs every billing.jobs.interval until shutdown.
+	jobsDone := make(chan struct{})
+	jobsCtx, stopJobs := context.WithCancel(ctx)
+	defer func() { stopJobs(); <-jobsDone }()
+	go func() {
+		defer close(jobsDone)
+		if cfg.Billing.Jobs.Enabled {
+			runBillingJobs(jobsCtx, log, mods.Billing, cfg.Billing.Jobs.Interval)
+		}
+	}()
+
 	select {
 	case err := <-errCh:
 		return fmt.Errorf("server stopped: %w", err)
@@ -253,4 +275,80 @@ func serve(ctx context.Context) error {
 	}
 	log.Info("server stopped cleanly")
 	return nil
+}
+
+// newSelfServe builds the self-serve billing rules and, when billing.doku.enabled, the DOKU SNAP client
+// and the verifier for DOKU's notifications. Key files are read once at startup.
+func newSelfServe(cfg config.Config, log *slog.Logger) (billing.SelfServeConfig, billing.Gateway, error) {
+	b := cfg.Billing
+	ss := billing.SelfServeConfig{FreePlanCode: b.FreePlanCode, EnterprisePlanCode: b.EnterprisePlanCode, GraceDays: b.RenewalGraceDays,
+		CheckoutExpiry: b.CheckoutExpiry, OverageDueDays: b.OverageDueDays}
+	d := b.Doku
+	if !d.Enabled {
+		return ss, nil, nil
+	}
+	keys := make([]string, 0, len(d.Banks))
+	for k := range d.Banks {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		bank := d.Banks[k]
+		if bank.PartnerServiceID == "" || bank.Channel == "" {
+			continue
+		}
+		ss.Banks = append(ss.Banks, billing.Bank{Key: k, Name: bank.Name, Channel: bank.Channel, PartnerServiceID: bank.PartnerServiceID})
+	}
+	pemKey, err := os.ReadFile(d.PrivateKeyFile) //nolint:gosec // operator-configured secret file
+	if err != nil {
+		return ss, nil, fmt.Errorf("read billing.doku.privateKeyFile: %w", err)
+	}
+	key, err := doku.ParsePrivateKey(pemKey)
+	if err != nil {
+		return ss, nil, err
+	}
+	client, err := doku.New(doku.Options{BaseURL: d.APIBaseURL(), ClientID: d.ClientID, ClientSecret: d.ClientSecret, PrivateKey: key,
+		HTTP: &http.Client{Timeout: d.Timeout}})
+	if err != nil {
+		return ss, nil, err
+	}
+	tokens, err := doku.NewTokenIssuer(d.NotificationTokenSecret, 15*time.Minute, nil)
+	if err != nil {
+		return ss, nil, err
+	}
+	ss.Notifications = billing.NotificationAuth{ClientID: d.ClientID, ClientSecret: d.ClientSecret, Tokens: tokens, VerifyToken: d.VerifyNotificationToken}
+	if d.DokuPublicKeyFile != "" {
+		pub, err := os.ReadFile(d.DokuPublicKeyFile) //nolint:gosec // operator-configured key file
+		if err != nil {
+			return ss, nil, fmt.Errorf("read billing.doku.dokuPublicKeyFile: %w", err)
+		}
+		if ss.Notifications.DokuPublicKey, err = doku.ParsePublicKey(pub); err != nil {
+			return ss, nil, err
+		}
+	}
+	log.Info("DOKU virtual account payments enabled", "environment", d.Environment, "banks", len(ss.Banks))
+	return ss, client, nil
+}
+
+// runBillingJobs runs the billing sweep now and then every interval until ctx is cancelled.
+func runBillingJobs(ctx context.Context, log *slog.Logger, svc *billing.Service, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		out, err := svc.RunJobs(ctx)
+		switch {
+		case err != nil:
+			log.Error("billing sweep failed", "err", err)
+		case len(out.Errors) > 0:
+			log.Warn("billing sweep finished with errors", "errors", out.Errors)
+		default:
+			log.Info("billing sweep finished", "trials_ended", out.TrialsEnded, "lapsed", out.Lapsed, "overage_invoices", out.OverageInvoices,
+				"virtual_accounts_expired", out.VAsExpired)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

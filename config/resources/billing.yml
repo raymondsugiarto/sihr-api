@@ -1,0 +1,28 @@
+# Self-serve subscription billing and the DOKU payment gateway (SNAP Virtual Account).
+billing:
+  jobs:
+    enabled: true # run the billing sweep inside `serve`; set false when cron runs `server billing run-jobs`
+    interval: 1h
+  freePlanCode: GRATIS # plan after a trial ends or a paid plan lapses (data kept, paid features locked)
+  enterprisePlanCode: ENTERPRISE
+  renewalGraceDays: 7 # a paid plan stays usable (past_due) this long after its period ends
+  checkoutExpiry: 24h # lifetime of a checkout virtual account
+  overageDueDays: 14
+  doku:
+    enabled: false # true: offer VA payment in the Merchant Portal
+    environment: sandbox # sandbox | production (production is required when server.rest.env is production)
+    baseUrl: "" # empty = https://api-sandbox.doku.com or https://api.doku.com by environment
+    clientId: "" # env: BILLING_DOKU_CLIENTID
+    clientSecret: "" # secret: BILLING_DOKU_CLIENTSECRET (never in YAML)
+    privateKeyFile: "" # merchant RSA private key PEM; env: BILLING_DOKU_PRIVATEKEYFILE (never commit the key)
+    dokuPublicKeyFile: "" # DOKU's public key PEM; env: BILLING_DOKU_DOKUPUBLICKEYFILE
+    notificationTokenSecret: "" # secret (>= 32 bytes): BILLING_DOKU_NOTIFICATIONTOKENSECRET
+    verifyNotificationToken: true # require the B2B token we issued to DOKU on every notification
+    timeout: 15s
+    # VA banks offered. partnerServiceId (the BIN DOKU assigns per bank, up to 8 digits) comes from the
+    # DOKU Back Office; a bank with an empty partnerServiceId is not offered.
+    banks:
+      bca: { name: BCA, channel: VIRTUAL_ACCOUNT_BCA, partnerServiceId: "" }
+      mandiri: { name: Mandiri, channel: VIRTUAL_ACCOUNT_BANK_MANDIRI, partnerServiceId: "" }
+      bri: { name: BRI, channel: VIRTUAL_ACCOUNT_BRI, partnerServiceId: "" }
+      bni: { name: BNI, channel: VIRTUAL_ACCOUNT_BNI, partnerServiceId: "" }

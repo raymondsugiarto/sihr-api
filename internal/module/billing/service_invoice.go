@@ -103,7 +103,7 @@ func (s *Service) compute(ctx context.Context, tenantID string, start, end civil
 	if err != nil {
 		return draft{}, err
 	}
-	if sub.Status != SubActive && sub.Status != SubPastDue {
+	if sub.Status != SubActive && sub.Status != SubPastDue && sub.Status != SubEnterprise {
 		return draft{}, apperror.Conflict(fmt.Sprintf("a %s subscription cannot be invoiced", sub.Status))
 	}
 	if end.IsZero() {
@@ -121,6 +121,9 @@ func (s *Service) compute(ctx context.Context, tenantID string, start, end civil
 		return draft{}, err
 	}
 	price, ok := PickPrice(prices, start)
+	if !ok && sub.CustomMonthlyPrice != nil {
+		price, ok = PlanPrice{Currency: Currency}, true // contract price only (Enterprise has no list price)
+	}
 	if !ok {
 		return draft{}, apperror.Conflict(fmt.Sprintf("plan %s has no price in force on %s", plan.Code, start))
 	}

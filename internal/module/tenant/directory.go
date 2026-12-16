@@ -142,11 +142,20 @@ type BillingInfo struct {
 
 // PlanInfo is the plan data the billing module needs.
 type PlanInfo struct {
-	ID           string
-	Code         string
-	Name         string
-	MaxEmployees int
-	Features     string // JSON array of feature flags
+	ID                  string
+	Code                string
+	Name                string
+	MaxEmployees        int
+	Features            string // JSON array of feature flags
+	IsActive            bool
+	Kind                string // free | self_serve | enterprise | custom
+	SortOrder           int
+	SelfieRetentionDays int
+}
+
+func toPlanInfo(p Plan) PlanInfo {
+	return PlanInfo{ID: p.ID, Code: p.Code, Name: p.Name, MaxEmployees: p.MaxEmployees, Features: p.Features, IsActive: p.IsActive,
+		Kind: PlanKind(p), SortOrder: p.SortOrder, SelfieRetentionDays: p.SelfieRetentionDays}
 }
 
 // Billing returns the billing view of tenant id (database.ErrNotFound when unknown).
@@ -175,5 +184,53 @@ func (d *Directory) PlanByID(ctx context.Context, id string) (PlanInfo, error) {
 	if err != nil {
 		return PlanInfo{}, err
 	}
-	return PlanInfo{ID: p.ID, Code: p.Code, Name: p.Name, MaxEmployees: p.MaxEmployees, Features: p.Features}, nil
+	return toPlanInfo(p), nil
+}
+
+// Plans returns every live plan (the catalog is small: a few dozen rows at most).
+func (d *Directory) Plans(ctx context.Context) ([]PlanInfo, error) {
+	rows, _, err := d.repo.ListPlans(ctx, 0, 1000)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PlanInfo, 0, len(rows))
+	for _, p := range rows {
+		out = append(out, toPlanInfo(p))
+	}
+	return out, nil
+}
+
+// ApplyPlan puts tenant id on plan planID with employee cap maxEmployees (0 = no cap). Billing calls it
+// inside its own transaction when a subscription starts, is paid, lapses to the free plan or becomes an
+// Enterprise contract. A trial tenant becomes active; a suspended or terminated tenant keeps its status
+// (suspension stays a manual decision of tenant management).
+func (d *Directory) ApplyPlan(ctx context.Context, id, planID string, maxEmployees int) error {
+	t, err := d.repo.LockTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	now := d.now().UTC()
+	t.PlanID, t.MaxEmployees, t.UpdatedAt = &planID, maxEmployees, now
+	if t.Status == StatusTrial {
+		t.Status, t.TrialEndsAt, t.ActivatedAt = StatusActive, nil, &now
+	}
+	return d.repo.UpdateTenant(ctx, t)
+}
+
+// TrialTenants returns the billing view of every live tenant still on trial (for the billing sweep).
+func (d *Directory) TrialTenants(ctx context.Context) ([]BillingInfo, error) {
+	var out []BillingInfo
+	for offset := 0; ; offset += 500 {
+		rows, _, err := d.repo.ListTenants(ctx, ListParams{Status: StatusTrial, Offset: offset, Limit: 500})
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range rows {
+			out = append(out, BillingInfo{ID: t.ID, Code: t.Code, Name: t.Name, LegalName: t.LegalName, Address: t.Address, Status: t.Status,
+				PlanID: t.PlanID, MaxEmployees: t.MaxEmployees, TrialEndsAt: t.TrialEndsAt})
+		}
+		if len(rows) < 500 {
+			return out, nil
+		}
+	}
 }

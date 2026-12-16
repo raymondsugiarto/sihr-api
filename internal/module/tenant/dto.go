@@ -155,9 +155,13 @@ type CreatePlanInput struct {
 	Code         string   `json:"code"         validate:"required,min=2,max=50,alphanum"`
 	Name         string   `json:"name"         validate:"required,min=2,max=255"`
 	Description  string   `json:"description"  validate:"omitempty,max=2000"`
-	MaxEmployees int      `json:"maxEmployees" validate:"required,min=1,max=1000000"`
+	MaxEmployees int      `json:"maxEmployees" validate:"min=0,max=1000000"` // 0 = no cap (Enterprise: the contract sets it)
 	Features     []string `json:"features"     validate:"omitempty,max=50,dive,min=1,max=50"`
 	IsActive     *bool    `json:"isActive"`
+	// Kind is free | self_serve | enterprise | custom (default custom).
+	Kind                string `json:"kind"                validate:"omitempty,oneof=free self_serve enterprise custom"`
+	SortOrder           int    `json:"sortOrder"           validate:"min=0,max=10000"`
+	SelfieRetentionDays int    `json:"selfieRetentionDays" validate:"min=0,max=3650"`
 }
 
 // UpdatePlanInput is the full plan (PUT).
@@ -170,15 +174,18 @@ type ListPlansInput struct {
 
 // PlanOutput is a plan.
 type PlanOutput struct {
-	ID           string    `json:"id"`
-	Code         string    `json:"code"`
-	Name         string    `json:"name"`
-	Description  string    `json:"description"`
-	MaxEmployees int       `json:"maxEmployees"`
-	Features     []string  `json:"features"`
-	IsActive     bool      `json:"isActive"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	ID                  string    `json:"id"`
+	Code                string    `json:"code"`
+	Name                string    `json:"name"`
+	Description         string    `json:"description"`
+	MaxEmployees        int       `json:"maxEmployees"`
+	Features            []string  `json:"features"`
+	IsActive            bool      `json:"isActive"`
+	Kind                string    `json:"kind"`
+	SortOrder           int       `json:"sortOrder"`
+	SelfieRetentionDays int       `json:"selfieRetentionDays"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
 }
 
 func toPlanOutput(p Plan) PlanOutput {
@@ -189,7 +196,7 @@ func toPlanOutput(p Plan) PlanOutput {
 	}
 	return PlanOutput{
 		ID: p.ID, Code: p.Code, Name: p.Name, Description: p.Description, MaxEmployees: p.MaxEmployees,
-		Features: features, IsActive: p.IsActive, CreatedAt: p.CreatedAt.UTC(), UpdatedAt: p.UpdatedAt.UTC(),
+		Features: features, IsActive: p.IsActive, Kind: PlanKind(p), SortOrder: p.SortOrder, SelfieRetentionDays: p.SelfieRetentionDays, CreatedAt: p.CreatedAt.UTC(), UpdatedAt: p.UpdatedAt.UTC(),
 	}
 }
 
@@ -199,4 +206,12 @@ func utcPtr(t *time.Time) *time.Time {
 	}
 	u := t.UTC()
 	return &u
+}
+
+// PlanKind is the kind of p, "custom" for older rows without one.
+func PlanKind(p Plan) string {
+	if p.Kind == "" {
+		return PlanCustom
+	}
+	return p.Kind
 }

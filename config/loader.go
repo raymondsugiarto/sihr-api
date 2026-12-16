@@ -34,10 +34,11 @@ type Config struct {
 	Storage      StorageConfig
 	Leave        LeaveConfig
 	Overtime     OvertimeConfig
+	Billing      BillingConfig
 }
 
 // files are read in order. Every file is required; add new concerns here.
-var files = []string{"server.yml", "logger.yml", "database.yml", "auth.yml", "tenant.yml", "notification.yml", "storage.yml", "leave.yml", "overtime.yml"}
+var files = []string{"server.yml", "logger.yml", "database.yml", "auth.yml", "tenant.yml", "notification.yml", "storage.yml", "leave.yml", "overtime.yml", "billing.yml"}
 
 // basepath is the directory of this source file (<repo>/config). It is only valid when the
 // binary was built from source without -trimpath (go run, go test); otherwise set CONFIG_PATH.
@@ -157,6 +158,9 @@ func (c Config) validate() error {
 	}
 	if c.Overtime.RequestAheadDays < 0 || c.Overtime.ClaimBackDays < 0 {
 		return errors.New("overtime.requestAheadDays and overtime.claimBackDays must be >= 0")
+	}
+	if err := c.Billing.validate(c.Server.Rest.IsProduction()); err != nil {
+		return err
 	}
 	return nil
 }

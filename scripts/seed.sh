@@ -55,7 +55,8 @@ printf '%s\n' "$PLATFORM_PASSWORD" |
 PTOKEN=$(call POST /platform/auth/login "$(jq -nc --arg e "$PLATFORM_EMAIL" --arg p "$PLATFORM_PASSWORD" '{email:$e,password:$p}')" | jq -r .accessToken)
 
 say "Plans"
-call POST /platform/plans '{"code":"STARTER","name":"Starter","description":"Small teams","maxEmployees":25,"features":["attendance","roster"]}' "$PTOKEN" >/dev/null
+# STARTER, BASIC, GROWTH, PRO, GRATIS and ENTERPRISE come from the catalog seed command.
+go run ./cmd/server billing seed-plans
 call POST /platform/users "$(jq -nc '{email:"finance@hr.local",fullName:"Fina Finance",role:"finance",password:"Finance12345"}')" "$PTOKEN" >/dev/null || true
 BUSINESS=$(call POST /platform/plans '{"code":"BUSINESS","name":"Business","description":"Growing companies","maxEmployees":200,"features":["attendance","roster","import","documents"]}' "$PTOKEN" | jq -r .id)
 

@@ -48,6 +48,7 @@ type Service struct {
 	platform PlatformAuditor
 	cfg      config.TenantConfig
 	now      func() time.Time
+	trials   TrialStarter
 }
 
 // NewService builds the service.
@@ -57,6 +58,15 @@ func NewService(repo Repository, tx Transactor, admins AdminCreator, audit Audit
 
 // WithClock overrides the clock (tests).
 func (s *Service) WithClock(now func() time.Time) *Service { s.now = now; return s }
+
+// TrialStarter is told about every new trial tenant, inside the sign-up transaction (implemented by
+// billing, which records the trial subscription).
+type TrialStarter interface {
+	StartTrial(ctx context.Context, tenantID string, endsAt time.Time) error
+}
+
+// WithTrialStarter sets the trial hook (optional).
+func (s *Service) WithTrialStarter(t TrialStarter) *Service { s.trials = t; return s }
 
 // errCodeUnavailable is deliberately the same for "taken" and "reserved" codes.
 var errCodeUnavailable = apperror.Conflict("company code is not available")
@@ -119,6 +129,11 @@ func (s *Service) create(ctx context.Context, in SignupInput, planID string) (Si
 		}
 		if err := s.repo.CreateTenant(ctx, t); err != nil {
 			return err
+		}
+		if s.trials != nil && t.Status == StatusTrial && t.TrialEndsAt != nil {
+			if err := s.trials.StartTrial(ctx, t.ID, *t.TrialEndsAt); err != nil {
+				return err
+			}
 		}
 		tctx := tenancy.WithTenant(ctx, t.ID)
 		set := DefaultSetting(tz, locale)
@@ -360,6 +375,10 @@ func (s *Service) fillPlan(ctx context.Context, p *Plan, in CreatePlanInput) err
 	}
 	p.Code, p.Name, p.Description, p.MaxEmployees, p.Features = code, in.Name, in.Description, in.MaxEmployees, string(fj)
 	p.IsActive = in.IsActive == nil || *in.IsActive
+	p.Kind, p.SortOrder, p.SelfieRetentionDays = in.Kind, in.SortOrder, in.SelfieRetentionDays
+	if p.Kind == "" {
+		p.Kind = PlanCustom
+	}
 	return nil
 }
 

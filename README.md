@@ -58,6 +58,7 @@ and PostgreSQL 14+.
 cp .env.example .env                      # optional; set DATABASE_MAIN_PASSWORD, JWT secrets
 createdb hr                               # once
 make migrate-up                           # or rely on database.main.autoMigrate=true at serve
+make seed-plans                           # plan catalog + launch prices; idempotent, run on every deploy
 printf '%s\n' 'S3cure-pass1' | make platform-user email=ops@example.com name="Ops" role=super_admin
 make run                                  # serves :8080, /healthz, /readyz, /api/v1/...
 make test                                 # go test -race ./...
@@ -845,6 +846,91 @@ management, and a subscription change does not change the tenant's plan or emplo
 reminder emails, no credit notes, no proration, no multi-currency, no payment gateway webhooks, no
 recurring-schedule worker (an admin runs `generate-all` and issues the drafts). Seed data:
 `db/seed/seed_dev.sql` (ACME on BUSINESS, one paid and one issued fake invoice).
+
+### 3.8.1 Plan catalog, self-serve subscriptions and DOKU virtual accounts
+
+Migrations `000056`-`000060` add the plan catalog (`plan.kind`, `sort_order`, `selfie_retention_days`), the
+self-serve period and Enterprise contract fields on `tenant_subscription`, `invoice.purpose` / `plan_id` /
+`billing_cycle` / `expires_at`, and two tables, `virtual_account_payment` and `payment_notification`.
+Migrations stay DDL-only: the catalog rows come from the seed command, not a migration.
+
+**Seed the catalog** after `db migrate up`, in every environment (production included) and on every deploy:
+
+```bash
+make seed-plans                 # = go run ./cmd/server billing seed-plans
+./server billing seed-plans     # with the built binary (needs only the database config)
+```
+
+It upserts GRATIS, STARTER, BASIC, GROWTH, PRO and ENTERPRISE by plan code in one transaction
+(`billing.SeedCatalog`): a missing plan is created with its fixed id (`7a110000-…-00000000000{1..6}`); an
+existing live plan keeps its id and gets the catalog's name, description, cap, features, kind, order and
+selfie retention, and is set active again. The launch price version (effective 2026-01-01, ids
+`7a120000-…-00000000000{1..5}`) is created when missing and corrected when its amounts differ. Price versions
+added in the Admin Portal are never touched, nothing is deleted, and a second run changes nothing. Edit the
+catalog in `internal/module/billing/seed_catalog.go`.
+
+| Plan | Employees included / cap | Monthly | Annual (per year) | Overage / employee / month | Selfie retention |
+| --- | --- | --- | --- | --- | --- |
+| GRATIS | 5 / 5 (employee data + attendance only) | 0 | 0 | none | 30 days |
+| STARTER | 10 / 150 | 350.000 | 3.600.000 | 35.000 | 180 days |
+| BASIC | 20 / 150 | 600.000 | 6.000.000 | 30.000 | 180 days |
+| GROWTH | 50 / 150 | 1.250.000 | 13.200.000 | 25.000 | 365 days |
+| PRO | 100 / 150 | 2.300.000 | 24.000.000 | 23.000 | 365 days |
+| ENTERPRISE | contract | contract | contract | contract | 365 days |
+
+Lifecycle: sign-up starts a 30-day trial (every feature, up to 100 employees). When it ends, the company moves
+to GRATIS: its data is kept, and paid modules answer 403. The merchant feature gate is `billing.FeatureGuard`,
+run inside merchant authentication; it covers roster, leave, overtime, payroll and reports. A paid self-serve
+plan runs for a period (`periodStart`..`periodEnd`, one month or one year). After it ends the subscription is
+`past_due`. After `billing.renewalGraceDays` more days, it lapses to GRATIS. Overage is invoiced monthly in
+arrears at the plan's monthly per-employee rate, for annual plans too, from the employee count at billing time.
+`GET /billing/usage` suggests an upgrade when the next plan is cheaper (Starter to Basic at 18 employees, Basic
+to Growth at 42, Growth to Pro at 93), when the current plan cannot hold the employees, or when a company with
+more than 150 employees needs Enterprise.
+
+**Merchant Portal** (`tenant_admin`): `GET /billing/catalog` (plans priced for today's employee count, the banks,
+the suggestion), `POST /billing/checkout` `{planId, billingCycle, bank}` (issues the plan invoice and opens a DOKU
+virtual account; the same request again returns the open account), `POST /billing/invoices/:id/pay` `{bank}`
+(an account for an unpaid checkout or overage invoice). The invoice detail includes `virtualAccount`.
+
+**SaaS Admin Portal**: `PUT /platform/billing/tenants/:tenantId/enterprise` (contract number, dates, terms,
+employee cap, optional monthly price and `nextInvoiceDate`), `POST /platform/billing/invoices/:id/mark-paid`
+`{paidDate, method?, reference, note}`, `POST /platform/billing/invoices/:id/unmark-paid` `{reason}` (reverses the
+payments; both are audited), and `POST /platform/billing/jobs/run`. Enterprise invoices are the ordinary manual
+or generated invoices. They never go through DOKU.
+
+**Billing sweep** (`billing.jobs.enabled`, every `billing.jobs.interval` inside `serve`, or
+`server billing run-jobs` from an external scheduler). It records and ends trials, marks ended periods past_due
+and lapses them, expires unpaid virtual accounts and their checkout invoices (a late payment is still honoured),
+issues overage invoices, and marks overdue subscriptions. Every step is idempotent.
+
+**DOKU (SNAP, Virtual Account)**. Sandbox by default (`https://api-sandbox.doku.com`). The client
+(`internal/payment/doku`) gets a B2B token (`POST /authorization/v1/access-token/b2b`, `SHA256withRSA` with the
+merchant private key over `clientId|timestamp`) and creates the account
+(`POST /virtual-accounts/bi-snap-va/v1.1/transfer-va/create-va`, `HMAC-SHA512` with the client secret over
+`METHOD:PATH:TOKEN:hex(sha256(minified body)):TIMESTAMP`). DOKU calls two public endpoints, which answer in
+DOKU's SNAP JSON shape rather than the app envelope:
+
+- `POST /api/v1/payments/doku/authorization/v1/access-token/b2b` issues DOKU a short-lived access token. DOKU's
+  RSA signature is verified with DOKU's public key.
+- `POST /api/v1/payments/doku/v1.1/transfer-va/payment` is the payment notification. The bearer token and the
+  `HMAC-SHA512` `X-SIGNATURE` over the raw body are verified. The notification is processed once under a row
+  lock on the virtual account; a retry gets the same acknowledgement (`2002500`). A wrong amount answers
+  `4042513`, an unknown `trxId` answers `4042512`. Every notification is stored in `payment_notification`.
+
+Register both URLs (on the public API host) in the DOKU Back Office. Environment (never put keys in YAML):
+
+| Variable | Meaning |
+| --- | --- |
+| `BILLING_DOKU_ENABLED` | `true` to offer online payment |
+| `BILLING_DOKU_ENVIRONMENT` | `sandbox` (default) or `production` |
+| `BILLING_DOKU_CLIENTID` | DOKU Client ID (`BRN-...`) |
+| `BILLING_DOKU_CLIENTSECRET` | DOKU secret key (HMAC) |
+| `BILLING_DOKU_PRIVATEKEYFILE` | path to the merchant RSA private key (PEM) whose public key is uploaded to DOKU |
+| `BILLING_DOKU_DOKUPUBLICKEYFILE` | path to DOKU's public key (PEM), to verify DOKU's token requests |
+| `BILLING_DOKU_NOTIFICATIONTOKENSECRET` | at least 32 random characters; signs the tokens issued to DOKU |
+| `BILLING_DOKU_BANKS_<BANK>_PARTNERSERVICEID` | the BIN / partner service id DOKU assigned per bank (`BCA`, `MANDIRI`, `BRI`, `BNI`); a bank without one is not offered |
+| `BILLING_JOBS_ENABLED` | run the sweep inside `serve` (default `true`) |
 
 ## Not built (stubs / skipped)
 

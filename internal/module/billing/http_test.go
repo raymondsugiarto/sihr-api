@@ -20,6 +20,7 @@ import (
 type httpEnv struct {
 	*env
 	app      *app.App
+	cfg      config.Config
 	merchant *authn.Issuer
 	platform *authn.Issuer
 }
@@ -44,7 +45,7 @@ func newHTTPEnv(t *testing.T) httpEnv {
 	e := newEnv(t)
 	a := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), app.NewHealth(),
 		NewHandler(e.svc, authn.Authenticate(mi, nil), authn.Authenticate(pi, nil)))
-	return httpEnv{env: e, app: a, merchant: mi, platform: pi}
+	return httpEnv{env: e, app: a, cfg: cfg, merchant: mi, platform: pi}
 }
 
 func (h httpEnv) platToken(t *testing.T, role tenancy.Role) string {
@@ -137,6 +138,10 @@ var platformRoutes = []route{
 	{"POST", "/platform/billing/invoices/" + u1 + "/payments", `{}`},
 	{"GET", "/platform/billing/invoices/" + u1 + "/pdf", ""},
 	{"POST", "/platform/billing/payments/" + u1 + "/reverse", `{}`},
+	{"PUT", "/platform/billing/tenants/" + u1 + "/enterprise", `{}`},
+	{"POST", "/platform/billing/invoices/" + u1 + "/mark-paid", `{}`},
+	{"POST", "/platform/billing/invoices/" + u1 + "/unmark-paid", `{}`},
+	{"POST", "/platform/billing/jobs/run", ""},
 }
 
 var merchantRoutes = []route{
@@ -145,6 +150,9 @@ var merchantRoutes = []route{
 	{"GET", "/billing/invoices", ""},
 	{"GET", "/billing/invoices/" + u1, ""},
 	{"GET", "/billing/invoices/" + u1 + "/pdf", ""},
+	{"GET", "/billing/catalog", ""},
+	{"POST", "/billing/checkout", `{}`},
+	{"POST", "/billing/invoices/" + u1 + "/pay", `{}`},
 }
 
 func TestRBACOnEveryRoute(t *testing.T) {

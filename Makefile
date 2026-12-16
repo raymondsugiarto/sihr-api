@@ -52,9 +52,12 @@ migrate-version: ## Print the current migration version
 migrate-force: ## Force a version (dirty-state recovery): make migrate-force version=N
 	@go run ./cmd/$(APP) db migrate force $(version) --schema=$(schema)
 
-.PHONY: vet platform-user
+.PHONY: vet platform-user seed-plans
 vet: ## go vet
 	go vet ./...
 
 platform-user: ## Create a platform user: make platform-user email=ops@example.com name="Ops" role=super_admin (password on stdin)
 	@go run ./cmd/$(APP) platform create-user --email "$(email)" --name "$(name)" --role "$(or $(role),super_admin)"
+
+seed-plans: ## Create or update the plan catalog and launch prices (idempotent, safe in production; run after migrate-up)
+	@go run ./cmd/$(APP) billing seed-plans

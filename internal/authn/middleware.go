@@ -16,9 +16,13 @@ type SessionChecker interface {
 	CheckSession(ctx context.Context, p tenancy.Principal) error
 }
 
-// Authenticate verifies the bearer token with issuer, runs checker (may be nil), and binds the
-// principal (and, for merchant tokens, the tenant) to the request context.
-func Authenticate(issuer *Issuer, checker SessionChecker) fiber.Handler {
+// Guard is an extra per-request check that runs after the principal is bound (e.g. plan feature gating).
+// It returns a client-safe *apperror.Error to refuse the request.
+type Guard func(c fiber.Ctx) error
+
+// Authenticate verifies the bearer token with issuer, runs checker (may be nil), binds the principal
+// (and, for merchant tokens, the tenant) to the request context, then runs the guards in order.
+func Authenticate(issuer *Issuer, checker SessionChecker, guards ...Guard) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		raw := c.Get(fiber.HeaderAuthorization)
 		token, ok := strings.CutPrefix(raw, "Bearer ")
@@ -36,6 +40,11 @@ func Authenticate(issuer *Issuer, checker SessionChecker) fiber.Handler {
 			}
 		}
 		c.SetContext(ctx)
+		for _, g := range guards {
+			if err := g(c); err != nil {
+				return err
+			}
+		}
 		return c.Next()
 	}
 }
